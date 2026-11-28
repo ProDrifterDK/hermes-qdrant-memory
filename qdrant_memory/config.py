@@ -211,6 +211,8 @@ DEFAULTS: dict[str, Any] = {
     "capture_distill_api_key": "",
     "capture_distill_timeout_s": 60.0,
     "capture_distill_max_calls": 40,
+    # A drop verdict needs a second, identical call to agree (else the item goes to review).
+    "capture_distill_confirm_drops": False,
     # Characters kept from each context row sent with a candidate.
     "capture_distill_context_chars": 1500,
     "session_prefetch_candidates": 32,
@@ -304,6 +306,7 @@ _BOOL_KEYS = {
     "capture_auto_apply",
     "capture_mirror_builtin_memory",
     "capture_distill_enabled",
+    "capture_distill_confirm_drops",
     "capture_heuristic_enabled",
     "capture_known_context",
 }

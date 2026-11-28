@@ -8,7 +8,7 @@ around it (``conversation_slice``: the turns before it and the next user turns, 
 and a later reversal are visible):
 
 - ``decision``: ``keep`` or ``drop``;
-- ``fact``: one self-contained sentence in the message's language (``keep``);
+- ``fact``: one or two self-contained sentences in the message's language (``keep``);
 - ``kind``: one of the capture kinds (``capture_queue.KIND_TYPES``);
 - ``durable_confidence`` (0 to 1), ``task_scoped`` and ``reversed``: the auto rule's inputs;
 - ``sensitive_category``: ``SENSITIVE_CATEGORIES``;
@@ -17,8 +17,9 @@ and a later reversal are visible):
 
 ``parse_verdict`` validates the answer against that schema and refuses anything else (a
 missing or extra key, a wrong type, a value outside its enum or range, an empty or
-multi-sentence-sized fact, a fact holding a secret). Every failure (endpoint down, timeout,
-HTTP error, invalid JSON, a verdict outside the schema) is a ``DistillError`` with a short
+over-long fact, a fact of more than ``MAX_FACT_SENTENCES`` sentences, a fact holding a
+secret). Every failure (endpoint down, timeout, HTTP error, invalid JSON, a verdict outside
+the schema) is a ``DistillError`` with a short
 reason; the caller (capture_run) then queues the candidate for review exactly as without the
 distiller. Nothing here writes anywhere; ``state.db`` is read through the C' read-only reader.
 
@@ -50,7 +51,7 @@ from qdrant_memory.session_origin import _Unavailable, _read_retrying
 
 # Bump on any change to SYSTEM_PROMPT, the user payload or the schema: every queued item
 # records the version that judged it.
-PROMPT_VERSION = "capture-distill-v6"
+PROMPT_VERSION = "capture-distill-v10"
 DECISIONS = ("keep", "drop")
 KINDS = tuple(KIND_TYPES)
 SENSITIVE_CATEGORIES = ("none", "identity", "money", "security", "health", "family", "third_party")
@@ -78,69 +79,80 @@ SECRET_PLACEHOLDER = "[omitted: this message may hold a secret]"
 SYSTEM_PROMPT = """\
 You review candidate memories for a personal AI assistant. A keyword heuristic flagged one \
 message the user wrote, because it contains words such as "always", "never", "remember", \
-"I prefer", "by default" or "from now on". About three in four flagged messages are not worth \
-keeping. Decide whether this message holds something the assistant should still know weeks \
-from now, in a later conversation, and if so, rewrite it as one self-contained fact. The \
-user reviews every kept item before it is stored.
+"save", "I prefer", "by default" or "from now on". Most flagged messages are not worth \
+keeping: the words are there, but the message asks for something now. Read the message with \
+the conversation around it and decide whether it tells the assistant something it should \
+still know in a new conversation weeks from now. If so, write it as a short self-contained \
+fact. The user reviews every kept item before it is stored.
 
-KEEP when the message (read with its context) states something lasting:
-- a standing preference or rule for how the assistant should work;
-- a lasting decision, default, constraint or design rule for a named project, product, tool \
-or place: how a feature must behave from now on, a default setting, a guideline for all \
-future work on it, a saved preferred option the user asked to remember. This counts even \
-when it came up while working on that project, as long as it will still apply to future \
-work on it. An answer to the assistant's question that settles how a product or feature \
-should work from now on (an option to turn off, a behaviour it must have, with or without a \
-reason) is such a decision;
-- a lasting fact about the user's life, schedule, availability or relationships that will \
-change how the assistant helps with future requests, including a recurring situation ("this \
-always happens"). Keep it and set sensitive_category.
-The test: would this sentence help the assistant in a new conversation next month about the \
-same project or the user's life? If yes, keep.
+KEEP when the message states something lasting:
+- a standing rule or preference for how the assistant should work, or for all future work \
+on a named project, product, tool or place: a default ("by default", "always", "from now \
+on"), a constraint, an approval the user wants before something is done, how a feature must \
+behave, a design rule with a reason that keeps holding (because ...). It counts even when it \
+is said while working on that project or inside feedback on a draft, as long as it will \
+still apply to later work. An answer to the assistant's question that settles how a product \
+or feature should work from now on (an option to turn off, a behaviour it must have), \
+especially with a lasting reason, is such a rule, also when it is one point of a numbered \
+list of answers;
+- a request to save a choice as the preferred one for a recurring purpose that the message \
+itself names ("save this spot as my preferred one when I ask to go to X"): keep it and say \
+that the exact details are in the cited conversation. "Save this location" or "save it" \
+without such a purpose in the message is a task, even when the context shows what it is;
+- a lasting fact about the user's life, work, schedule, family, health, money, accounts or \
+belongings, including a recurring situation ("this always happens", "nobody ever tells \
+me"), how the user always does something themselves and what it costs, a constraint on \
+their time, or the user correcting the assistant about such a fact ("no, the account I pay \
+into is ..."). Keep these even when they are personal or \
+sensitive, and name the category in sensitive_category: the user decides what happens to \
+sensitive items, you do not.
+The test: would this fact help the assistant in a new conversation next month? If yes, keep.
 
 DROP when any of these holds (drop_reason in brackets):
-- it reports a one-time event, a status, an appointment or news, with nothing that keeps \
-holding [past_event];
-- even with the context it cannot be turned into a self-contained fact: an approval like \
-"yes, do that" or "the second one", or "save that" when neither the message nor the context \
-says what it is for [missing_context]. A request to save a choice (a place, a setting, an \
-option) for a named purpose is self-contained even when its exact details are only in the \
-conversation: keep it and say the details are in the cited conversation;
-- personal, family, health or money details that would not change how the assistant helps \
-later: anecdotes, what something cost, purchases, how the user handles a chore, one-off \
-errands [personal_data];
-- pasted text, logs, command output, a long dump or a document [raw_dump];
-- it reports a bug, an error or a confusing behaviour to fix [bug_report];
-- a reaction to the current draft or iteration that only asks to change it now ("move this \
-button down", "I don't like this version", "that already exists") [project_feedback];
-- a request to do something now, an instruction for the current task only, or a correction \
-of what the assistant just did, said or assumed in this conversation, even if it uses \
-"always" or "never". A reminder about how to do the current work ("remember to use ...", \
-"don't forget ...") is part of the task unless it says it applies to all future work. A \
-request to build, redesign, change or prepare something is a task however detailed it is, \
-and so is the background the user gives for it (a description of their setup, files or \
-situation); only a rule inside it that keeps applying afterwards (a default, an "always", a \
-constraint with a lasting reason) is worth keeping [task_scoped];
+- it asks for something now, however it is worded: an instruction or a reminder for the \
+current task ("remember to use X", "don't forget Y", "you can also ask Z"), "save this", \
+"note this", "keep track of it", a choice among the options on the table ("I prefer to do \
+both together", "I prefer to pass"), a decision about what to do next, or a request to \
+build, redesign, prepare, check or fix something. The background the user gives for such a \
+request (their setup, files, accounts, situation, audience) and the constraints of the thing \
+requested (what it must keep, what may change) belong to the task too [task_scoped];
+- "save that", "save this location", "the second one", "yes, do that", "I handle it and you \
+review" when neither the message nor the context says what lasting purpose it serves \
+[missing_context];
+- a one-time event, an appointment, a plan for today or tomorrow, a status or news \
+[past_event];
+- feedback on the current draft, build or iteration that asks to change it now ("move the \
+button down", "I don't like this change", "it is missing colours", "that already exists"), \
+including a list of UI, game or product feedback meant for a ticket [project_feedback];
+- a bug, an error or a wrong behaviour to fix, including a correction of what the assistant \
+just saw, did or misunderstood in the current work ("there is no snow there, your vision is \
+wrong", "no, I meant take me there today") [bug_report];
+- pasted text, logs, command output or a data dump, even with a short instruction around \
+it [raw_dump];
+- it relays what another person, session or agent said ("X says: ...") rather than the \
+user's own rule [not_a_rule];
 - the following messages withdraw or contradict it [reversed];
-- it uses the trigger words without stating anything lasting (rhetoric, a question, a joke, \
-an exclamation), or it relays what another person said or wrote ("X says: ...") rather than \
-the user's own rule [not_a_rule];
+- the trigger words carry no lasting content: rhetoric, a question, a joke, an exclamation \
+[not_a_rule];
 - any other reason [other].
-The line between a lasting project rule (keep) and current-iteration feedback (drop): a \
-lasting rule says how something should always or by default be, or gives a reason that will \
-keep holding; iteration feedback asks to change the current draft. One message may mix a \
-request for now with a lasting rule: keep it and write only the lasting part.
+Sensitivity alone is never a reason to drop.
+A lasting project rule (keep) says how something should always or by default be, or gives a \
+reason that keeps holding; iteration feedback (drop) only asks to change the current draft. \
+One message may mix a request for now with a lasting rule or fact: keep it and write only \
+the lasting part.
 
-The fact (only when keep): one sentence, in the same language as the message, stating what \
-holds from now on, without greetings, praise, thanks or the request itself. Name the project, \
-product, tool, place or person it applies to, taking the name from the context when the \
-message does not say it, so the sentence is understandable on its own. Write it in the third \
-person about the user or the assistant (for example "The user prefers ..." or "El usuario \
-prefiere ..."). Never include credentials or secrets. Use "" when dropping.
+The fact (only when keep): one sentence, or two when the message states two lasting rules \
+(never more than two sentences; join details with commas or semicolons), in the same \
+language as the message, stating what holds from now on. Leave \
+out greetings, praise, thanks and the request itself. Name the project, product, tool, place \
+or person it applies to, taking the name from the context when the message does not say it, \
+so the fact is understandable on its own. Write it in the third person about the user or \
+the assistant (for example "The user prefers ..." or "El usuario prefiere ..."). Never \
+include credentials or secrets. Use "" when dropping.
 
 Fields:
 - decision: "keep" or "drop".
-- fact: the sentence, or "".
+- fact: the fact, or "".
 - kind: "preference", "invariant", "correction", "decision", "fact" or "procedure".
 - durable_confidence: 0 to 1, how sure you are that the statement holds beyond this \
 conversation.
@@ -178,8 +190,11 @@ class DistillSettings:
     timeout_s: float = 60.0
     max_calls: int = 40
     context_chars: int = 1500
+    # A ``drop`` verdict is applied only when a second, identical call agrees (reviewer M3:
+    # decisions flip at temperature 0, and a drop is the irreversible side).
+    confirm_drops: bool = False
     # Room for a reasoning model's thinking before the JSON (reasoning counts against it).
-    max_tokens: int = 4096
+    max_tokens: int = 8192
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> "DistillSettings":
@@ -191,6 +206,7 @@ class DistillSettings:
             timeout_s=max(1.0, min(600.0, _number(config.get("capture_distill_timeout_s"), 60.0))),
             max_calls=max(0, int(_number(config.get("capture_distill_max_calls"), 40))),
             context_chars=max(200, min(8000, int(_number(config.get("capture_distill_context_chars"), 1500)))),
+            confirm_drops=bool(config.get("capture_distill_confirm_drops")),
         )
 
     @property
@@ -313,7 +329,9 @@ def parse_verdict(content: Any) -> dict[str, Any]:
         raise DistillError("invalid_verdict:decision")
     kind = data["kind"].strip().lower()
     if kind not in KINDS:
-        raise DistillError("invalid_verdict:kind")
+        if decision != "drop":
+            raise DistillError("invalid_verdict:kind")
+        kind = ""  # a drop's kind is never used
     category = data["sensitive_category"].strip().lower()
     if category not in SENSITIVE_CATEGORIES:
         raise DistillError("invalid_verdict:sensitive_category")
@@ -429,12 +447,15 @@ class DistillResult:
     verdict: dict[str, Any] | None = None
     reason: str = ""
     latency_s: float = 0.0
+    confirm: str = ""  # agreed | disagreed | failed, when a drop was sent a second time
 
     def summary(self, settings: DistillSettings) -> dict[str, Any]:
         """Ids-and-numbers form for queue events and run reports (no fact text)."""
         out: dict[str, Any] = {"status": self.status, "prompt_version": PROMPT_VERSION, "model": settings.model}
         if self.reason:
             out["reason"] = self.reason
+        if self.confirm:
+            out["confirm"] = self.confirm
         if self.status != "skipped":
             out["latency_ms"] = int(round(self.latency_s * 1000))
         if self.verdict is not None:
@@ -461,6 +482,7 @@ class Distiller:
     skipped: dict[str, int] = field(default_factory=dict)
     latency_total_s: float = 0.0
     latency_max_s: float = 0.0
+    confirmations: dict[str, int] = field(default_factory=dict)
 
     def distill(self, session_id: str, msg_id: int, message: str, heuristic_kind: str) -> DistillResult:
         if self.calls >= self.settings.max_calls:
@@ -472,19 +494,26 @@ class Distiller:
         started = time.monotonic()
         try:
             context = conversation_slice(self.state_db, session_id, msg_id, chars=self.settings.context_chars)
-            self.calls += 1
-            content = call_endpoint(self.settings, chat_request(self.settings, message, context, heuristic_kind),
-                                    self.transport)
-            verdict = parse_verdict(content)
+            request = chat_request(self.settings, message, context, heuristic_kind)
+            verdict = self._ask(request)
         except DistillError as exc:
-            elapsed = time.monotonic() - started
-            self._latency(elapsed)
-            self.failed[exc.reason] = self.failed.get(exc.reason, 0) + 1
-            if exc.reason.startswith(_TRANSPORT_REASONS):
-                self.consecutive_failures += 1
-            else:
-                self.consecutive_failures = 0
-            return DistillResult("error", reason=exc.reason, latency_s=elapsed)
+            return self._failed(exc, started)
+        confirm = ""
+        if verdict["decision"] == "drop" and self.settings.confirm_drops:
+            if self.calls >= self.settings.max_calls:  # no room to confirm: never drop unconfirmed
+                self._latency(time.monotonic() - started)
+                return self._skip("confirm_call_cap")
+            try:
+                second = self._ask(request)
+            except DistillError as exc:
+                self.confirmations["failed"] = self.confirmations.get("failed", 0) + 1
+                failed = self._failed(exc, started)
+                failed.reason, failed.confirm = f"confirm:{exc.reason}", "failed"
+                return failed
+            confirm = "agreed" if second["decision"] == "drop" else "disagreed"
+            self.confirmations[confirm] = self.confirmations.get(confirm, 0) + 1
+            if confirm == "disagreed":
+                verdict = second
         elapsed = time.monotonic() - started
         self._latency(elapsed)
         self.consecutive_failures = 0
@@ -492,7 +521,21 @@ class Distiller:
             self.kept += 1
         else:
             self.dropped += 1
-        return DistillResult("ok", verdict=verdict, latency_s=elapsed)
+        return DistillResult("ok", verdict=verdict, latency_s=elapsed, confirm=confirm)
+
+    def _ask(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        self.calls += 1
+        return parse_verdict(call_endpoint(self.settings, request, self.transport))
+
+    def _failed(self, exc: DistillError, started: float) -> DistillResult:
+        elapsed = time.monotonic() - started
+        self._latency(elapsed)
+        self.failed[exc.reason] = self.failed.get(exc.reason, 0) + 1
+        if exc.reason.startswith(_TRANSPORT_REASONS):
+            self.consecutive_failures += 1
+        else:
+            self.consecutive_failures = 0
+        return DistillResult("error", reason=exc.reason, latency_s=elapsed)
 
     def _skip(self, reason: str) -> DistillResult:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -506,5 +549,6 @@ class Distiller:
         return {"status": "on", "prompt_version": PROMPT_VERSION, "model": self.settings.model,
                 "max_calls": self.settings.max_calls, "timeout_s": self.settings.timeout_s, "calls": self.calls,
                 "kept": self.kept, "dropped": self.dropped, "overridden": self.overridden, "failed": dict(self.failed),
-                "skipped": dict(self.skipped), "latency_s": {"total": round(self.latency_total_s, 3),
+                "skipped": dict(self.skipped), "confirm_drops": self.settings.confirm_drops,
+                **({"confirm": dict(self.confirmations)} if self.settings.confirm_drops else {}), "latency_s": {"total": round(self.latency_total_s, 3),
                                                               "max": round(self.latency_max_s, 3)}}

@@ -14,7 +14,10 @@ Failure modes, each pinned by a test below:
   value such as ``auto`` relaxes the auto rule's hard exclusions (identity, money, security);
 - the secret drop stops holding;
 - the distiller's ``fact`` refuses the second of two co-stated rules (one-sentence schema), or
-  accepts a paragraph.
+  accepts a paragraph;
+- with ``capture_distill_confirm_drops`` (reviewer M3), a drop is applied on one call, a keep
+  is sent twice, a disagreeing or failed confirmation drops the item, or the confirmation
+  call escapes the per-run cap; without it, a drop costs a second call.
 """
 from __future__ import annotations
 
@@ -243,3 +246,89 @@ def test_a_fact_of_three_sentences_is_refused():
 def test_abbreviations_and_decimals_do_not_count_as_sentences():
     fact = "The owner runs v2.5 of the tool, e.g. on the laptop. Default port is 8.080 on Mr. Smith's box."
     assert parse_verdict(_answer(fact))["fact"] == fact
+
+
+# --- M3: a drop needs a second agreeing call -------------------------------------------------------
+
+
+class _Sequence:
+    """Answers per candidate message, in call order (the last answer repeats)."""
+
+    def __init__(self, table, default):
+        self.table, self.default, self.seen = table, default, {}
+
+    def __call__(self, user):
+        message = json.loads(user)["message"]
+        for needle, answers in self.table.items():
+            if needle in message:
+                n = self.seen.get(needle, 0)
+                self.seen[needle] = n + 1
+                return answers[min(n, len(answers) - 1)]
+        return self.default
+
+
+DROP = verdict(decision="drop", fact="", drop_reason="task_scoped")
+KEEP = verdict(fact="Nightly backups go to the second disk only.")
+
+
+def _confirm_run(world, chat, answers, **config):
+    server = chat(_Sequence({RULE: answers}, verdict(fact="A distilled sentence for this row.")))
+    result = _run(_provider(world, server.url, capture_distill_confirm_drops=True, **config))
+    calls = sum(RULE in json.loads(u)["message"] for u in server.user_contents())
+    queued = [e for e in _events(world) if e["event"] == "queued" and e["msg_id"] == world["ids"]["rule"]]
+    return result, calls, queued
+
+
+def test_confirm_off_a_drop_costs_one_call(world, chat):
+    server = chat(_Sequence({RULE: [DROP, KEEP]}, verdict(fact="A distilled sentence for this row.")))
+    result = _run(_provider(world, server.url))
+    assert sum(RULE in json.loads(u)["message"] for u in server.user_contents()) == 1
+    assert result["report"]["counts"]["drops"]["distill_drop:task_scoped"] == 1
+
+
+def test_confirm_two_agreeing_drops_drop(world, chat):
+    result, calls, queued = _confirm_run(world, chat, [DROP, DROP])
+    assert calls == 2 and queued == []
+    assert result["report"]["counts"]["drops"]["distill_drop:task_scoped"] == 1
+    assert result["report"]["distill"]["confirm"] == {"agreed": 1}
+
+
+def test_confirm_a_disagreeing_second_call_keeps_with_its_fact(world, chat):
+    result, calls, queued = _confirm_run(world, chat, [DROP, KEEP])
+    assert calls == 2 and len(queued) == 1
+    assert queued[0]["fact"] == KEEP["fact"] and queued[0]["distill"]["confirm"] == "disagreed"
+    assert result["report"]["distill"]["confirm"] == {"disagreed": 1}
+
+
+@pytest.mark.parametrize("second", ["not json", ("status", 500)])
+def test_confirm_a_failed_second_call_sends_the_message_to_review(world, chat, second):
+    result, calls, queued = _confirm_run(world, chat, [DROP, second])
+    assert calls == 2 and len(queued) == 1
+    assert queued[0]["fact"] == RULE and "original_fact" not in queued[0]
+    assert queued[0]["distill"]["status"] == "error"
+
+
+def test_confirm_a_keep_is_never_sent_twice(world, chat):
+    _, calls, queued = _confirm_run(world, chat, [KEEP, DROP])
+    assert calls == 1 and queued[0]["fact"] == KEEP["fact"]
+
+
+def test_confirm_counts_against_the_call_cap_and_never_drops_unconfirmed(world, chat):
+    result, calls, queued = _confirm_run(world, chat, [DROP, DROP], capture_distill_max_calls=1)
+    assert calls == 1 and len(queued) == 1 and queued[0]["fact"] == RULE  # no room to confirm: review
+    assert result["report"]["distill"]["calls"] == 1
+
+
+# --- the kind of a drop does not matter --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["none", "", "request"])
+def test_a_drop_with_a_kind_outside_the_enum_is_still_a_drop(kind):
+    got = parse_verdict(json.dumps({**verdict(decision="drop", fact="", drop_reason="task_scoped"), "kind": kind}))
+    assert got["decision"] == "drop" and got["kind"] == "" and got["drop_reason"] == "task_scoped"
+
+
+def test_a_keep_with_a_kind_outside_the_enum_is_refused():
+    with pytest.raises(DistillError) as err:
+        parse_verdict(json.dumps({**verdict(), "kind": "none"}))
+    assert err.value.reason == "invalid_verdict:kind"

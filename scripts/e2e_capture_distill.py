@@ -14,12 +14,23 @@ and a real OpenAI-compatible endpoint for the distiller, on a temporary ``state.
 (repeatable, no private text). ``--from-state-db`` copies the named sessions' rows into a new
 temporary ``state.db`` (the source is attached read-only and never written).
 
-Checks, in order: ``capture run --apply`` with the distiller on (queue, auto route, report);
-``capture approve`` of several distilled items in one CLI call; ``capture reject``; a second
-run on a fresh home with the distiller pointed at a closed port (every candidate must go to
-review with the message as its fact, nothing dropped or auto-applied); the run reports hold
-no message text; the production collections, the real ``$HERMES_HOME/qdrant_memory`` files
-and the source ``state.db`` directory listing are unchanged.
+Checks, in order:
+
+1. an empty-sources user (fresh home: no built-in memory, no ``SOUL.md``, empty collection),
+   the distiller pointed at a closed port: known-context dedupe marks nothing, every candidate
+   goes to review with the message as its fact, nothing is dropped or auto-applied; then a
+   CLI batch reject;
+2. ``capture run --apply`` with the distiller on, on a home whose ``memories/MEMORY.md`` and
+   collection already hold one candidate each (synthetic mode): the first is dropped as
+   known and never queued, the second merges its citation into the stored point; the family
+   category is set to ``drop`` by ``capture_sensitive_policy`` (no family item is queued, its
+   drop row holds the reason only); queue, auto route, report;
+3. ``capture approve`` of several distilled items in one CLI call;
+4. a home with ``capture_heuristic_enabled: false`` and the mirror on: no lane A item, no
+   distiller call, the mirror still writes;
+5. the run reports hold no message text; the production collections, the real
+   ``$HERMES_HOME/qdrant_memory`` files and the source ``state.db`` directory listing are
+   unchanged.
 
 Safety: writes only the collections it creates (``<prefix><run>_memory`` / ``_learnings``; the
 prefix must start with ``tmp_ds_``), deleted at the end, also on failure, with their absence
@@ -48,7 +59,7 @@ from typing import Any
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_ROOT))
 
-REQUIRED_PREFIX = "tmp_ds_"
+REQUIRED_PREFIX = "tmp_ds2_"
 FORBIDDEN = frozenset({"hermes_memory", "hermes_learnings", "hermes_session_windows", "resystbot_learnings",
                        "picoclaw_memory", "hermes_memory_local27b", "hermes_learnings_local27b",
                        "hermes_session_windows_local27b"})
@@ -68,7 +79,17 @@ SYNTHETIC = [  # (role, text): invented, no real conversation
     ("user", "Prefiero que los resúmenes de estado sean cortos, en español y con los comandos al final."),
     ("assistant", "Entendido, los resúmenes serán cortos."),
     ("user", "Recuerda que el informe semanal del proyecto Atlas siempre empieza con la tabla de resumen."),
+    ("assistant", "Anything else for the release checklist?"),
+    ("user", "Always run the database migrations on a staging copy before production."),
+    ("assistant", "Noted. Should I block Tuesday afternoons in the calendar?"),
+    ("user", "Recuerda que mi hermana recoge a los niños del colegio todos los martes, así que ese día no agendes "
+             "nada a las 16:00."),
 ]
+# What the distiller-on home already knows (synthetic mode): one built-in memory entry, one stored point.
+KNOWN_MEMORY_ENTRY = "El informe semanal del proyecto Atlas siempre empieza con la tabla de resumen."
+KNOWN_POINT_TEXT = "Always run the database migrations on a staging copy before production."
+SOUL_TEXT = "You are a careful assistant.\n\nPrefer short answers about the garden irrigation timer.\n"
+MIRROR_ENTRY = "The irrigation timer in the garden runs at 06:30 on weekdays."
 
 
 class Receipt:
@@ -111,6 +132,20 @@ def make_state_db(path: Path, *, synthetic: bool, source: str = "", sessions: li
         for n, (role, text) in enumerate(SYNTHETIC):
             conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
                          "VALUES ('e2e-synthetic', ?, ?, ?, ?)", (role, text, T0 + n, uuid.uuid4().hex[:12]))
+        # One accepted built-in memory tool call, for the mirror (lane C).
+        n = len(SYNTHETIC)
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+                     "VALUES ('e2e-synthetic', 'user', 'Note where the irrigation timer schedule is.', ?, ?)",
+                     (T0 + n, uuid.uuid4().hex[:12]))
+        call = {"id": "e2e-mem-1", "type": "function", "function": {"name": "memory", "arguments": json.dumps(
+            {"target": "memory", "action": "add", "content": MIRROR_ENTRY})}}
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid, tool_calls) "
+                     "VALUES ('e2e-synthetic', 'assistant', '', ?, ?, ?)",
+                     (T0 + n + 1, uuid.uuid4().hex[:12], json.dumps([call])))
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid, tool_call_id) "
+                     "VALUES ('e2e-synthetic', 'tool', ?, ?, ?, 'e2e-mem-1')",
+                     (json.dumps({"success": True, "done": True, "target": "memory"}), T0 + n + 1.5,
+                      uuid.uuid4().hex[:12]))
     else:
         conn.execute("ATTACH DATABASE ? AS src", (f"file:{source}?mode=ro",))
         cols = {table: [r[1] for r in conn.execute(f"PRAGMA main.table_info({table})")]
@@ -150,7 +185,7 @@ class World:
         qdrant = self.parser.add_subparsers(dest="command", required=True).add_parser("qdrant")
         self.cli.register_cli(qdrant)
 
-    def home(self, name: str, state_db: Path, distill_url: str) -> Path:
+    def home(self, name: str, state_db: Path, distill_url: str, **extra: Any) -> Path:
         home = self.work / name
         home.mkdir(mode=0o700)
         config = {
@@ -164,6 +199,8 @@ class World:
             "capture_distill_enabled": True, "capture_distill_url": distill_url,
             "capture_distill_model": self.args.distill_model, "capture_distill_timeout_s": 90,
             "capture_distill_max_calls": self.args.max_calls,
+            **({"session_recall_rerank_url": self.args.rerank_url} if self.args.rerank_url else {}),
+            **extra,
         }
         (home / "qdrant_memory.json").write_text(json.dumps(config, indent=1), encoding="utf-8")
         return home
@@ -235,6 +272,34 @@ def check_distilled_run(world: World, home: Path, state_db: Path) -> dict[str, A
             dropped=len(dropped_ids))
     r.check("drop_rows_hold_only_ids_and_reasons",
             all(set(c) <= {"candidate_id", "route", "reason", "lane", "distill"} for c in dropped))
+    known = [c for c in rows if str(c.get("reason", "")).startswith("known_context:")]
+    merged_known = [c for c in rows if c.get("route") == "merge_point" and c.get("known")]
+    policy_drops = [c for c in rows if str(c.get("reason", "")).startswith("sensitive_policy:")]
+    block = report.get("known_context") or {}
+    r.check("known_rows_hold_only_ids_kind_and_score",
+            all(set(c) <= {"candidate_id", "route", "reason", "lane", "known"} for c in known)
+            and all(set(c["known"]) == {"kind", "method", "score"} for c in known + merged_known),
+            known=len(known), merged=len(merged_known), by_kind=block.get("by_kind"), sources=block.get("sources"))
+    r.check("known_candidates_never_reach_the_queue", not {c["candidate_id"] for c in known + merged_known}
+            & {e["candidate_id"] for e in events if e["event"] == "queued"})
+    if world.args.synthetic:
+        r.check("a_builtin_memory_entry_makes_its_candidate_known",
+                any(c["reason"] == "known_context:builtin_memory" for c in known), by_kind=block.get("by_kind"))
+        seeded = world.seeded_point
+        got = world.admin.retrieve(world.names["memory"], [seeded], with_payload=True) or [{}]
+        cited = [c.get("first_msg_id") for c in ((got[0].get("payload") or {}).get("session_origin") or {})
+                 .get("citations") or []]
+        r.check("a_stored_point_match_merges_the_citation_into_it",
+                any(c.get("into") == seeded and c.get("outcome") == "merged" for c in merged_known) and len(cited) == 1
+                and (got[0].get("payload") or {}).get("text") == KNOWN_POINT_TEXT, cited=len(cited))
+    r.check("policy_drop_rows_hold_the_reason_only",
+            all(set(c) <= {"candidate_id", "route", "reason", "lane"} for c in policy_drops), count=len(policy_drops))
+    r.check("no_queued_item_of_a_dropped_category",
+            not any((e.get("distill") or {}).get("sensitive_category") == "family" for e in queued),
+            family_policy_drops=sum(c["reason"] == "sensitive_policy:family" for c in policy_drops))
+    r.check("sensitive_items_never_auto_apply",
+            not any(c.get("route") == "auto" and ((c.get("distill") or {}).get("sensitive_category") not in
+                                                  (None, "none") or c.get("sensitive")) for c in rows))
     body = messages(state_db)
     r.check("kept_items_queue_the_distilled_sentence_cited_to_the_message",
             all(e["fact"] != e["original_fact"] and e["citation"]["first_msg_id"] == e["citation"]["last_msg_id"]
@@ -291,10 +356,17 @@ def check_batch_approve_and_reject(world: World, home: Path, state_db: Path, kep
 
 
 def check_distiller_down(world: World, state_db: Path) -> None:
+    """The empty-sources user: nothing in the collection, no built-in memory, no SOUL.md."""
     r = world.receipt
     home = world.home("home-distiller-down", state_db, closed_port_url())
     code, report, _ = world.cli_run(home, ["capture", "run", "--apply", "--json"])
     report = report or {}
+    block = report.get("known_context") or {}
+    r.check("empty_sources_user_marks_nothing_known",
+            block.get("status") == "on" and block.get("sources") == {} and block.get("known") == 0
+            and not any(str(c.get("reason", "")).startswith("known_context:") or c.get("known")
+                        for c in report.get("candidates") or []),
+            checked=block.get("checked"), sources=block.get("sources"))
     events = [e for e in queue_events(home) if e["event"] == "queued" and e.get("lane") == "heuristic"]
     rows = report.get("candidates") or []
     points = world.admin.scroll_by_filter(world.names["memory"], {"must": []}, limit=256, with_payload=True) or []
@@ -311,6 +383,48 @@ def check_distiller_down(world: World, state_db: Path) -> None:
             and rejected == set(ids), rejected=len(rejected))
 
 
+def check_heuristic_off_mirror_on(world: World, state_db: Path) -> None:
+    r = world.receipt
+    home = world.home("home-heuristic-off", state_db, world.args.distill_url, capture_heuristic_enabled=False,
+                      capture_mirror_builtin_memory=True)
+    code, report, err = world.cli_run(home, ["capture", "run", "--apply", "--json"])
+    report = report or {}
+    events = queue_events(home)
+    rows = report.get("candidates") or []
+    mirror = [c for c in rows if c.get("lane") == "mirror"]
+    points = world.admin.scroll_by_filter(world.names["memory"], {"must": [{"key": "capture_lane",
+                                                                            "match": {"value": "mirror"}}]},
+                                          limit=64, with_payload=True) or []
+    r.check("heuristic_off_lane_a_queues_nothing",
+            code == 0 and report.get("heuristic_enabled") is False
+            and not any(e.get("lane") == "heuristic" for e in events) and not any(c.get("lane") == "heuristic"
+                                                                                   for c in rows)
+            and "distill" in report and (report["distill"] or {}).get("calls") == 0,
+            code=code, stderr_tail=err[-200:] if code else "", calls=(report.get("distill") or {}).get("calls"))
+    r.check("heuristic_off_mirror_still_writes",
+            any(c.get("route") == "mirror" and c.get("outcome") == "applied" for c in mirror)
+            and any((p.get("payload") or {}).get("text") == MIRROR_ENTRY for p in points) if world.args.synthetic
+            else code == 0, mirror=len(mirror), points=len(points))
+
+
+def seed_known_sources(world: World, home: Path) -> str:
+    """The distiller-on home's existing knowledge: a MEMORY.md entry, a SOUL.md, one stored point."""
+    from qdrant_memory.embeddings import EmbeddingClient
+
+    (home / "memories").mkdir(mode=0o700)
+    (home / "memories" / "MEMORY.md").write_text(f"{MIRROR_ENTRY}\n§\n{KNOWN_MEMORY_ENTRY}", encoding="utf-8")
+    (home / "memories" / "USER.md").write_text("", encoding="utf-8")
+    (home / "SOUL.md").write_text(SOUL_TEXT, encoding="utf-8")
+    client = EmbeddingClient(world.args.embedding_url, world.args.embedding_model)
+    point = str(uuid.uuid4())
+    world.admin.ensure_collection(world.names["memory"], 1024, "Cosine")
+    world.admin.upsert(world.names["memory"], [{"id": point, "vector": client.embed_document(KNOWN_POINT_TEXT),
+                                                "payload": {"text": KNOWN_POINT_TEXT, "source_type": "indexed_file",
+                                                            "memory_kind": "source_chunk",
+                                                            "source_path": "docs/release.md"}}])
+    return point
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--work-dir", type=Path, required=True, help="Private directory (created 0700).")
@@ -325,6 +439,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--embedding-model", default="bge-m3")
     parser.add_argument("--prefix", default=REQUIRED_PREFIX)
     parser.add_argument("--max-calls", type=int, default=12)
+    parser.add_argument("--rerank-url", default="", help="session_recall_rerank_url for the known-context step.")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
     if not args.prefix.startswith(REQUIRED_PREFIX):
@@ -366,7 +481,9 @@ def main(argv: list[str] | None = None) -> int:
             check_distiller_down(world, state_db)
         except Exception as exc:  # noqa: BLE001 - recorded in the receipt
             receipt.crash("distiller_down", exc)
-        home = world.home("home-distiller-on", state_db, args.distill_url)
+        home = world.home("home-distiller-on", state_db, args.distill_url,
+                          capture_sensitive_policy={"family": "drop"})
+        world.seeded_point = seed_known_sources(world, home) if args.synthetic else ""
         try:
             outcome = check_distilled_run(world, home, state_db)
             meta["distilled_run"] = {"run_id": outcome["report"].get("run_id"),
@@ -376,6 +493,10 @@ def main(argv: list[str] | None = None) -> int:
             check_batch_approve_and_reject(world, home, state_db, outcome["kept"])
         except Exception as exc:  # noqa: BLE001
             receipt.crash("distilled_run", exc)
+        try:
+            check_heuristic_off_mirror_on(world, state_db)
+        except Exception as exc:  # noqa: BLE001
+            receipt.crash("heuristic_off_mirror_on", exc)
     finally:
         removed = []
         for name in names.values():
@@ -402,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
                           sorted(os.listdir(source_dir)) == before_listing)
     meta["seconds"] = round(time.time() - started, 1)
     passed = all(c["pass"] for c in receipt.checks)
-    out = {"schema": "qdrant-capture-distill-e2e-v1", "pass": passed, **meta, "checks": receipt.checks}
+    out = {"schema": "qdrant-capture-distill-e2e-v2", "pass": passed, **meta, "checks": receipt.checks}
     text = json.dumps(out, indent=1, sort_keys=True)
     (work / "receipt.json").write_text(text, encoding="utf-8")
     os.chmod(work / "receipt.json", 0o600)
