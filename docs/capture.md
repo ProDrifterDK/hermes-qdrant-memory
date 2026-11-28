@@ -7,10 +7,11 @@ built in slices; this page describes what exists today.
 |---|---|---|
 | CP1 | Removes the session-hook capture paths that never worked | done |
 | CP2 | Read-only `state.db` reader, authorship classifier, cursor, opt-in session-lane filter | done |
-| CP4 | Persisted review queue, approval routes, nightly `capture run` with the heuristic detector, digest | done (review only; the auto route needs a second signal that does not exist yet) |
+| CP4 | Persisted review queue, approval routes, nightly `capture run` with the heuristic detector, digest | done |
 | CP5 | Mirror of the agent's built-in `memory` tool writes | done |
 | CP2 follow-up | Opt-in legacy/hybrid recall filter for stored turns of harnesses and probes | done |
-| later | Local-model extractor (second signal), watcher drain | not built |
+| distiller | Lane A's second signal: an opt-in model verdict and distilled fact per heuristic hit; batch review | done (opt-in; its offline gate did not pass on one install, see "Distiller") |
+| later | Watcher drain | not built |
 
 Capture is off by default (`capture_mode: off`): no capture tool is registered, `capture run`
 refuses, and nothing below touches Qdrant or the queue. Capture never writes `state.db`.
@@ -235,6 +236,13 @@ kind, and prints the cursor state. Read-only on `state.db`; the cursor moves onl
 | `capture_daily_auto_cap` | `5` | At most this many auto-applied facts per local day. |
 | `capture_dedupe_threshold` | `0.92` | Cosine at or above which a candidate is a near duplicate of a stored capture. |
 | `capture_digest_language` | `en` | `en` or `es`. |
+| `capture_distill_enabled` | `false` | Judge each lane A candidate with the distiller (see "Distiller"). Needs the URL and the model. |
+| `capture_distill_url` | `""` | OpenAI-compatible base URL ending in `/v1` (the run POSTs to `<url>/chat/completions`). |
+| `capture_distill_model` | `""` | Model name sent to the endpoint. |
+| `capture_distill_api_key` | `""` | Sent as `Authorization: Bearer`; redacted in config output. Empty: no header. |
+| `capture_distill_timeout_s` | `60` | Deadline of one call (1 to 600). |
+| `capture_distill_max_calls` | `40` | At most this many calls per run; the rest go to review undistilled. |
+| `capture_distill_context_chars` | `1500` | Characters kept from each context row sent with a candidate (200 to 8000). |
 
 A bare `on`/`off` in YAML is read as a boolean; both spellings work for `capture_mode`.
 
@@ -274,12 +282,16 @@ One batch over the rows after the capture cursor (optionally only the last N day
 3. **Gate.** The extraction write gate (`evaluate_source_extraction_candidate`); `reject` and
    `skip` drop.
 4. **Dedupe**, in order: the same candidate id already queued (any state); the same normalized
-   fact pending in the queue (the citation is merged into that item); the exact point already
-   stored; a dense near match among stored captures (`capture_lane` set, not superseded) at or
+   fact pending in the queue (the citation is merged into that item; a distilled item is matched
+   on the message it was distilled from); the exact point already stored; then, after the
+   distiller, a dense near match among stored captures (`capture_lane` set, not superseded) at or
    above `capture_dedupe_threshold` (the citation is merged into that point). A row the host
    re-copied during compaction (same `message_uid`) is neither a new item nor a new citation.
-5. **Route**: `review`, or `auto` when the auto rule holds.
-6. **Lane C**, when enabled (next section).
+5. **Distiller**, when enabled (see "Distiller"): `drop` removes the candidate; `keep` replaces
+   its proposed fact with the distilled sentence; a failure leaves it as it was.
+6. **Dense dedupe** among stored captures (on the distilled sentence when there is one), then the
+   **route**: `review`, or `auto` when the auto rule holds.
+7. **Lane C**, when enabled (next section).
 
 A dry run (the default) only reads (Qdrant search included) and writes its run report.
 `--apply` needs `capture_mode: on`: it expires overdue review items, appends the queue events,
@@ -293,8 +305,92 @@ heuristic fired, a second signal says the statement is durable with confidence a
 kind is preference, invariant, correction or decision, the second signal does not scope it to the
 task and saw no reversal in the next messages, the item is not identity, money or security, the
 write gate says `store`, and the day has fewer than `capture_daily_auto_cap` auto-applied items.
-The second signal is the local-model extractor of a later slice; **no second signal ships yet, so
-with `capture_auto_apply: true` nothing auto-applies today** and every hit goes to review.
+The second signal is the distiller's verdict (`durable_confidence`, `task_scoped`, `reversed`);
+the rule also needs the verdict's own `kind` to be one of the four and its
+`sensitive_category` to be `none`. Without the distiller (or when it failed for that candidate)
+there is no second signal and every hit goes to review, as before. An auto-applied item stores
+the distilled sentence.
+
+#### Distiller
+
+Module: `qdrant_memory/capture_distill.py`. Off by default (`capture_distill_enabled: false`);
+when it is off, or enabled without `capture_distill_url` and `capture_distill_model` (the run
+report then says `misconfigured`), `capture run` behaves exactly as without it.
+
+For each lane A candidate that passed the secret check, the citation, the write gate and the
+exact dedupes, the run makes one chat-completions call (`temperature: 0`,
+`response_format: json_object`) with a system prompt and, as the user turn, a JSON object: the
+message (as queued), the heuristic's kind, and a read-only slice of the conversation from
+`state.db`: the two rows before the message and the rows after it up to the second user turn
+(at most four), each cut to `capture_distill_context_chars`. Host text (notices, compaction
+summaries) is left out of the slice, envelopes are stripped as for capture, and a row holding a
+secret is replaced by a placeholder. A message holding a secret never reaches this step (it is
+dropped first, and the write gate rejects it too); the distiller refuses one anyway.
+
+The answer must be one JSON object with exactly these keys (`parse_verdict`; anything else is a
+failure):
+
+| key | value |
+|---|---|
+| `decision` | `keep` or `drop` |
+| `fact` | `keep`: one sentence of 3 words to 500 characters, in the message's language, with no secret; `drop`: ignored |
+| `kind` | `preference`, `invariant`, `correction`, `decision`, `fact` or `procedure` |
+| `durable_confidence` | a number from 0 to 1 |
+| `task_scoped`, `reversed` | booleans |
+| `sensitive_category` | `none`, `identity`, `money`, `security`, `health`, `family` or `third_party` |
+| `drop_reason` | `drop`: `past_event`, `missing_context`, `personal_data`, `raw_dump`, `bug_report`, `project_feedback`, `task_scoped`, `reversed`, `not_a_rule` or `other`; `keep`: empty |
+
+- **Drop**: the candidate never enters the queue and nothing is written. The run report lists
+  it with its candidate id, lane, the reason `distill_drop:<drop_reason>` and the verdict's
+  numbers; never its text (the reason is an enum for that reason). A later run that reads the
+  row again judges it again.
+- **Keep**: the queued fact is the distilled sentence; the message stays in the queued event as
+  `original_fact` and remains the citation (`resolve_span` on the exact row) and the candidate
+  id (so reruns and dedupe see the same item). The write is the heuristic write with the
+  sentence as text, `capture_fact_edited: true` and `capture_original_fact_sha256` (the
+  message's digest); the extraction write gate runs again on the sentence, and if it refuses,
+  the candidate is queued undistilled. Approving without `fact` stores the sentence; the
+  `approved` and `applied` events carry `fact_edited` and `original_fact_sha256`. The digest and
+  `capture review` show the sentence.
+- **Failure** (endpoint down, timeout, HTTP error, invalid JSON, a verdict outside the schema,
+  a truncated answer): the candidate is queued for review exactly as without the distiller (the
+  message as fact, never auto, never dropped), and the run report records the reason in
+  `errors` and in the `distill` block.
+- Every queued heuristic item records `distill`: the status, the prompt version
+  (`PROMPT_VERSION`, bumped on any prompt or schema change), the model and, on success, the
+  verdict's numbers and flags. The run report's `distill` block counts calls, kept, dropped,
+  failures and skips by reason, and the latency (total and max).
+
+Bounds: one call at a time; each call has a hard deadline (`capture_distill_timeout_s`, plus
+one second, also when the server sends its answer slowly); at most `capture_distill_max_calls`
+calls per run (the rest are queued undistilled, `skipped: call_cap`); after three transport
+failures in a row the run stops calling (`skipped: endpoint_unavailable`). A night with the
+endpoint down therefore costs at most three timeouts.
+
+Where the text goes: the message and its context slice are sent to `capture_distill_url`. Point
+it at a model on the same machine when the conversation must not leave it.
+
+**Offline gate.** `scripts/distill_gate.py LABELS --state-db PATH --url URL --model MODEL
+--out-dir DIR [--runs 3]` runs the distiller (same prompt, slice, schema and bounds) over a
+labelled set of past candidates and reports, per split, the approvals kept and the rejects
+dropped; per-item results go to a private directory. The labels format is documented in the
+script. It refuses to run when a labelled row is missing from `--state-db` (a candidate judged
+without its context measures nothing).
+
+Measured on one install: 58 past heuristic candidates from twelve days, 14 of them approved by
+the owner (a fixed split by candidate id: dev 7 approvals and 24 rejects, holdout 7 and 20), a
+hosted DeepSeek V4.1 Flash at temperature 0, prompt `capture-distill-v6`, three runs of the
+full set. Approvals kept: 10, 12 and 11 of 14 (holdout 3, 5 and 4 of 7). Rejects dropped: 22, 21
+and 19 of 44 (holdout 8, 7 and 6 of 20). Failures (sent to review): 3, 1 and 1 (truncated or
+over-long answers). Latency per call: p50 about 5 s, worst 38 s. Ten of the 58 decisions changed
+between runs although the temperature was 0. The gate set for it (holdout at least 6 of 7 and 14
+of 20, full set at least 12 of 14 and 31 of 44, on the worst run) did not pass. The dev split
+kept every approval but dropped only 13 or 14 of its 24 rejects; the holdout lost approvals as
+well. Among the dev rejects, 5 of 24 were statements durable in form that the owner rejected as
+already known elsewhere (a profile rule, a stored memory) or as a duplicate of an approved
+message; the message and its context slice cannot show that. A drop removes the
+candidate from review, so with these numbers about one approved memory in five would have been
+lost. Keep the distiller off on such an install until a prompt or model passes the gate.
 
 ### Lane C: mirror of the built-in `memory` tool
 
@@ -329,8 +425,8 @@ shapes, actions and outcomes.
 
 ```bash
 hermes qdrant capture review [--limit 10] [--offset 0] [--json]
-hermes qdrant capture approve <id> [--fact "one sentence"] [--no-dry-run --approve] [--json]
-hermes qdrant capture reject <id> [--no-dry-run --approve] [--json]
+hermes qdrant capture approve <id> [<id> ...] [--fact "one sentence"] [--no-dry-run --approve] [--json]
+hermes qdrant capture reject <id> [<id> ...] [--no-dry-run --approve] [--json]
 ```
 
 The tools `qdrant_capture_review` (pending items, paginated), `qdrant_capture_approve` and
@@ -338,7 +434,21 @@ The tools `qdrant_capture_review` (pending items, paginated), `qdrant_capture_ap
 and a dry run of the same id in the same process) do the same in chat. They exist only on the
 `full` tool surface and only while `capture_mode` is not `off`.
 
-**Distilled fact.** A heuristic item queues the owner's whole message. Approval takes an optional
+**Batches.** Both tools take `ids` (a list of at most 50 full or short ids) instead of `id`: one
+dry run of the list, then one live call with the same list. Results come back per id
+(`results`, with `ok` and `failed` counts); one failing id does not stop the others, and a short
+id and its full id are decided once. Each id keeps the single-item guarantees: the live call
+decides only the ids whose matching dry run ran earlier in the process (anything else is refused
+for that id, nothing written), and approval re-verifies each citation. `fact` is accepted only
+with a single id. The refusal of a live call without its dry run names the next step: call with
+`dry_run=true` and the same ids (and fact), show the preview, then repeat with `dry_run=false`
+and `approve=true`. The CLI takes several ids the same way (`--fact` only with one); like the
+single-id command it runs the dry run itself before the live batch.
+
+**Distilled fact.** A heuristic item queues the owner's whole message, unless the distiller kept
+it: then the queued fact is already the distilled sentence (`distilled: true` in the review
+list, with the message as `original_fact`), and approving without `fact` stores that sentence
+with the same edit marks as below, `original_fact_sha256` naming the message. Approval takes an optional
 `fact` (tool argument, CLI `--fact TEXT`): a rewritten one-sentence statement of what holds,
 written by the agent (the tool description asks it to propose one and show it) or by the owner.
 Whitespace is collapsed to one line; at most 500 characters. The rest does not change:

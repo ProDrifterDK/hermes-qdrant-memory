@@ -885,11 +885,16 @@ an install that does not turn it on):
   `capture_mirror_builtin_memory: true`, a mirror of the agent's built-in `memory` tool writes.
   Every candidate cites its exact `state.db` row, goes through the existing write gate and dedupe,
   and lands in a persisted review queue (`$HERMES_HOME/qdrant_memory/capture/queue.jsonl`).
-- `hermes qdrant capture review | approve <id> | reject <id>` and the tools `qdrant_capture_review`,
-  `qdrant_capture_approve`, `qdrant_capture_reject` (full surface only, shown only while capture is
-  on) decide review items. Approval re-verifies the citation and writes only through the existing
-  extraction-approval or manual-store path, with the captured conversation as origin. Cron sessions
-  can list but never approve.
+- With `capture_distill_enabled: true` (default `false`) an OpenAI-compatible model judges each
+  heuristic hit and its surrounding turns: dropped hits never reach the queue, kept ones queue a
+  distilled one-sentence fact cited to the message, and the verdict is the auto route's second
+  signal. Any failure sends the hit to review as without it. See docs/capture.md "Distiller".
+- `hermes qdrant capture review | approve <id>... | reject <id>...` and the tools
+  `qdrant_capture_review`, `qdrant_capture_approve`, `qdrant_capture_reject` (full surface only,
+  shown only while capture is on) decide review items, one id or a batch (`ids`: one dry run, then
+  the live call with the same ids). Approval re-verifies the citation and writes only through the
+  existing extraction-approval or manual-store path, with the captured conversation as origin.
+  Cron sessions can list but never approve.
 - `hermes qdrant capture digest` prints a short daily summary for a no-agent cron delivery, and
   nothing when nothing is new.
 - `session_prefetch_exclude_machine: true` (default `false`) uses the same classifier to keep
