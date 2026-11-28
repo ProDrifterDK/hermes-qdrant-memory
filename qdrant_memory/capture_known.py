@@ -133,6 +133,7 @@ class KnownMatch:
     score: float
     point_id: str = ""
     payload: Mapping[str, Any] | None = None
+    text: str = ""  # the matched source text: for measurement only, never in a report
 
     def summary(self) -> dict[str, Any]:
         """Ids-and-numbers form for the run report (no text)."""
@@ -236,7 +237,7 @@ class KnownContext:
         found = None
         best = max(pool, key=lambda entry: entry[2])
         if best[2] >= self.dense_threshold:
-            found = KnownMatch(best[0], "dense", best[2], best[3], best[4])
+            found = KnownMatch(best[0], "dense", best[2], best[3], best[4], best[1])
         elif self.rerank_url:
             self.rerank_calls += 1
             try:
@@ -248,7 +249,7 @@ class KnownContext:
                 ranked = []
             if ranked and ranked[0][1] >= self.rerank_threshold:
                 entry = pool[ranked[0][0]]
-                found = KnownMatch(entry[0], "rerank", ranked[0][1], entry[3], entry[4])
+                found = KnownMatch(entry[0], "rerank", ranked[0][1], entry[3], entry[4], entry[1])
         if found is not None:
             self.by_kind[found.kind] = self.by_kind.get(found.kind, 0) + 1
             self.by_method[found.method] = self.by_method.get(found.method, 0) + 1

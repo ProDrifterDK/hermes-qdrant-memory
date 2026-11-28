@@ -79,6 +79,8 @@ SYNTHETIC = [  # (role, text): invented, no real conversation
     ("user", "Prefiero que los resúmenes de estado sean cortos, en español y con los comandos al final."),
     ("assistant", "Entendido, los resúmenes serán cortos."),
     ("user", "Recuerda que el informe semanal del proyecto Atlas siempre empieza con la tabla de resumen."),
+    ("assistant", "Which time zone should the Atlas reports use?"),
+    ("user", "Por defecto usa siempre la zona horaria de Santiago en los informes del proyecto Atlas."),
     ("assistant", "Anything else for the release checklist?"),
     ("user", "Always run the database migrations on a staging copy before production."),
     ("assistant", "Noted. Should I block Tuesday afternoons in the calendar?"),

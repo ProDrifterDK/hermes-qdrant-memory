@@ -231,10 +231,16 @@ kind, and prints the cursor state. Read-only on `state.db`; the cursor moves onl
 | `capture_mode` | `off` | `off`: no capture tools, `capture run` refuses. `dry_run`: runs only report. `on`: `capture run --apply` queues, writes the auto and mirror routes and advances the cursor. |
 | `capture_owner_senders` | `[]` | Gateway sender tags (the `[Name] ` prefix the gateway puts on messages in shared channels) that are the owner. Empty: no row of a shared channel qualifies. A row without a sender tag in a one-to-one conversation (DM, CLI, desktop, TUI) is the owner's. |
 | `capture_review_expiry_days` | `21` | A review item nobody decided expires after this many days: an `expired` event, no write. |
+| `capture_heuristic_enabled` | `true` | Lane A (the heuristic over the owner's messages). `false` turns it off while lane C keeps running; `capture_mode` still gates the whole run. |
 | `capture_mirror_builtin_memory` | `false` | Lane C: mirror the agent's built-in `memory` tool writes (part of `capture run`). |
 | `capture_auto_apply` | `false` | Allow the auto route of lane A (see "Auto route"). |
 | `capture_daily_auto_cap` | `5` | At most this many auto-applied facts per local day. |
 | `capture_dedupe_threshold` | `0.92` | Cosine at or above which a candidate is a near duplicate of a stored capture. |
+| `capture_known_context` | `true` | Known-context dedupe of lane A candidates (see "Known context"). |
+| `capture_known_dense_threshold` | `0.80` | Cosine at or above which a source already holds a candidate. Model-specific (measured with bge-m3). |
+| `capture_known_rerank_threshold` | `1.0` | With `session_recall_rerank_url` set: rerank score at or above which the reranker confirms a match below the dense threshold. |
+| `capture_known_context_files` | `[]` | Extra files whose text counts as known (`~` is expanded). A missing file is skipped. |
+| `capture_sensitive_policy` | `{}` | Per category the distiller reports (`identity`, `money`, `security`, `health`, `family`, `third_party`): `review` (every category's default) or `drop` (see "Sensitive categories"). |
 | `capture_digest_language` | `en` | `en` or `es`. |
 | `capture_distill_enabled` | `false` | Judge each lane A candidate with the distiller (see "Distiller"). Needs the URL and the model. |
 | `capture_distill_url` | `""` | OpenAI-compatible base URL ending in `/v1` (the run POSTs to `<url>/chat/completions`). |
@@ -243,6 +249,7 @@ kind, and prints the cursor state. Read-only on `state.db`; the cursor moves onl
 | `capture_distill_timeout_s` | `60` | Deadline of one call (1 to 600). |
 | `capture_distill_max_calls` | `40` | At most this many calls per run; the rest go to review undistilled. |
 | `capture_distill_context_chars` | `1500` | Characters kept from each context row sent with a candidate (200 to 8000). |
+| `capture_distill_confirm_drops` | `false` | A `drop` verdict is applied only when a second, identical call agrees; otherwise the second verdict (a keep) or review. |
 
 A bare `on`/`off` in YAML is read as a boolean; both spellings work for `capture_mode`.
 
@@ -281,17 +288,22 @@ One batch over the rows after the capture cursor (optionally only the last N day
    resolved span drops the candidate with a reason.
 3. **Gate.** The extraction write gate (`evaluate_source_extraction_candidate`); `reject` and
    `skip` drop.
+   `capture_heuristic_enabled: false` skips this lane (and everything up to step 7) for the run.
 4. **Dedupe**, in order: the same candidate id already queued (any state); the same normalized
    fact pending in the queue (the citation is merged into that item; a distilled item is matched
-   on the message it was distilled from); the exact point already stored; then, after the
-   distiller, a dense near match among stored captures (`capture_lane` set, not superseded) at or
-   above `capture_dedupe_threshold` (the citation is merged into that point). A row the host
+   on the message it was distilled from); the exact point already stored; then the known-context
+   dedupe (next step); then, after the distiller, a dense near match among stored captures
+   (`capture_lane` set, not superseded) at or above `capture_dedupe_threshold`, on the distilled
+   sentence and on the raw message (the citation is merged into that point). A row the host
    re-copied during compaction (same `message_uid`) is neither a new item nor a new citation.
-5. **Distiller**, when enabled (see "Distiller"): `drop` removes the candidate; `keep` replaces
-   its proposed fact with the distilled sentence; a failure leaves it as it was.
-6. **Dense dedupe** among stored captures (on the distilled sentence when there is one), then the
-   **route**: `review`, or `auto` when the auto rule holds.
-7. **Lane C**, when enabled (next section).
+5. **Known context**, when on (see "Known context"): a candidate already held by the user's
+   sources is not queued; a match on a stored point merges the citation into it.
+6. **Distiller**, when enabled (see "Distiller"): `drop` removes the candidate; `keep` replaces
+   its proposed fact with the distilled one; a failure leaves it as it was. The sensitive policy
+   applies to the category it reports.
+7. **Dense dedupe** among stored captures, then the **route**: `review`, or `auto` when the auto
+   rule holds.
+8. **Lane C**, when enabled (next section).
 
 A dry run (the default) only reads (Qdrant search included) and writes its run report.
 `--apply` needs `capture_mode: on`: it expires overdue review items, appends the queue events,
@@ -310,6 +322,53 @@ the rule also needs the verdict's own `kind` to be one of the four and its
 `sensitive_category` to be `none`. Without the distiller (or when it failed for that candidate)
 there is no second signal and every hit goes to review, as before. An auto-applied item stores
 the distilled sentence.
+
+#### Known context
+
+Module: `qdrant_memory/capture_known.py`. On by default (`capture_known_context: true`). A lane
+A candidate whose content the user's setup already holds is not queued. The sources are
+whatever exists for the run's `HERMES_HOME`; each is skipped silently when it is missing,
+empty, unreadable or not text, so a fresh install (no vault, an empty built-in memory, no
+`SOUL.md`) marks nothing known and the run is the same as with the step off:
+
+| kind | source |
+|---|---|
+| `collection` | the memory collection: every live point of any kind (captures, manual stores, indexed files of any `index_dirs`, summaries). Never a source: quarantined points, `fact_status` superseded or deprecated, a `superseded_by` link, lineage records and pending chunks, and conversation-turn transcripts (`source_type: conversation`, from `sync_turns`), which hold the candidate's own words, not knowledge. |
+| `builtin_memory`, `builtin_user` | the host's built-in memory: `memories/MEMORY.md` and `memories/USER.md` (entries split on `§`) |
+| `soul` | `SOUL.md` |
+| `context_file` | each file of `capture_known_context_files` |
+
+Method: file entries are split into sentence chunks (a whole entry dilutes the vector of a
+one-line rule) and embedded once per run, only when a candidate reaches this step. The raw
+message is embedded as a query and compared with the chunks and the collection (the 15 nearest
+chunks and 10 nearest live points). It is known when the best cosine reaches
+`capture_known_dense_threshold`, or, when `session_recall_rerank_url` names a cross-encoder
+reranker, when the reranker scores one of that pool at `capture_known_rerank_threshold` or
+more. A failing search, embedding or reranker never marks a candidate known.
+
+It runs before the distiller: no call is spent (and no text sent) on what the user's sources
+already hold, it works for a user without a distiller, and on the measured set the distilled
+sentence matched no better than the raw message (see "Measured" under "Distiller").
+
+Outcome: a match on a stored point routes the candidate to `merge_point` (the citation is
+merged into that point, rule `dedupe:known_context`); a match on a file drops it with the
+reason `known_context:<kind>`. The report row and the run report's `known_context` block carry
+the source kind, the method and the score; never the message or the matched text.
+
+#### Sensitive categories
+
+The distiller reports a `sensitive_category` (`none`, `identity`, `money`, `security`, `health`,
+`family`, `third_party`); `capture_sensitive_policy` decides what happens per category:
+
+- `review` (the default for every category): the item is never dropped for being sensitive and
+  never auto-applied. A distiller drop for sensitivity alone (`drop_reason: personal_data`)
+  sends the message to review as without the distiller (`distill.status: overridden`);
+- `drop`: the item is dropped; the report row holds the candidate id, the lane and the reason
+  `sensitive_policy:<category>` only.
+
+Any other value, or an unknown category, counts as `review`. Not configurable: the auto rule's
+exclusions (identity, money and security by the message's markers, any category the distiller
+names) and the secret drop.
 
 #### Distiller
 
@@ -333,8 +392,8 @@ failure):
 | key | value |
 |---|---|
 | `decision` | `keep` or `drop` |
-| `fact` | `keep`: one sentence of 3 words to 500 characters, in the message's language, with no secret; `drop`: ignored |
-| `kind` | `preference`, `invariant`, `correction`, `decision`, `fact` or `procedure` |
+| `fact` | `keep`: one or two sentences (a message stating two rules keeps both in one reviewable item: one message, one citation, one candidate id), 3 words to 500 characters, in the message's language, with no secret; `drop`: ignored |
+| `kind` | `preference`, `invariant`, `correction`, `decision`, `fact` or `procedure` (on `drop`, any value: it is not used) |
 | `durable_confidence` | a number from 0 to 1 |
 | `task_scoped`, `reversed` | booleans |
 | `sensitive_category` | `none`, `identity`, `money`, `security`, `health`, `family` or `third_party` |
@@ -361,6 +420,11 @@ failure):
   verdict's numbers and flags. The run report's `distill` block counts calls, kept, dropped,
   failures and skips by reason, and the latency (total and max).
 
+With `capture_distill_confirm_drops: true`, a `drop` verdict is sent a second time (the same
+request): two drops drop (`confirm: agreed`); a keep on the second call is used
+(`confirm: disagreed`); a failed second call, or no room left under the call cap, sends the
+message to review. A keep is never sent twice.
+
 Bounds: one call at a time; each call has a hard deadline (`capture_distill_timeout_s`, plus
 one second, also when the server sends its answer slowly); at most `capture_distill_max_calls`
 calls per run (the rest are queued undistilled, `skipped: call_cap`); after three transport
@@ -377,20 +441,44 @@ dropped; per-item results go to a private directory. The labels format is docume
 script. It refuses to run when a labelled row is missing from `--state-db` (a candidate judged
 without its context measures nothing).
 
-Measured on one install: 58 past heuristic candidates from twelve days, 14 of them approved by
-the owner (a fixed split by candidate id: dev 7 approvals and 24 rejects, holdout 7 and 20), a
-hosted DeepSeek V4.1 Flash at temperature 0, prompt `capture-distill-v6`, three runs of the
-full set. Approvals kept: 10, 12 and 11 of 14 (holdout 3, 5 and 4 of 7). Rejects dropped: 22, 21
-and 19 of 44 (holdout 8, 7 and 6 of 20). Failures (sent to review): 3, 1 and 1 (truncated or
-over-long answers). Latency per call: p50 about 5 s, worst 38 s. Ten of the 58 decisions changed
-between runs although the temperature was 0. The gate set for it (holdout at least 6 of 7 and 14
-of 20, full set at least 12 of 14 and 31 of 44, on the worst run) did not pass. The dev split
-kept every approval but dropped only 13 or 14 of its 24 rejects; the holdout lost approvals as
-well. Among the dev rejects, 5 of 24 were statements durable in form that the owner rejected as
-already known elsewhere (a profile rule, a stored memory) or as a duplicate of an approved
-message; the message and its context slice cannot show that. A drop removes the
-candidate from review, so with these numbers about one approved memory in five would have been
-lost. Keep the distiller off on such an install until a prompt or model passes the gate.
+**Measured** on one install (58 past heuristic candidates from twelve days, labelled by the
+owner; a fixed split by candidate id). Round 1 (prompt `capture-distill-v6`, iterated without
+context because of a harness bug) failed its gate. For round 2 the owner split his rejects:
+31 generic noise (one-off requests worded as rules, UI or game feedback meant for a ticket,
+past events, dumps, messages that need their context, relays), 7 already known to his setup
+(his `SOUL.md`, profile, vault, built-in memory), 2 ambiguous, and 4 personal, family or money
+facts he now wants kept. The distiller gate counts 18 must-keep items (dev 11, holdout 7) and 31
+must-drop (dev 18, holdout 13); the 9 others measure the known-context step only.
+
+Prompt `capture-distill-v10`, iterated with context on the dev split only, then frozen;
+temperature 0; three runs; every category `review`:
+
+| model | split | must-keep kept (runs 1, 2, 3) | must-drop dropped (runs 1, 2, 3) | failures |
+|---|---|---|---|---|
+| DeepSeek V4.1 Flash | dev | 11, 11, 11 of 11 | 16, 17, 17 of 18 | 0, 0, 0 |
+| | holdout | 4, 4, 5 of 7 | 9, 11, 10 of 13 | 0, 0, 1 |
+| | full | 15, 15, 16 of 18 | 25, 28, 27 of 31 | 0, 0, 1 |
+| DeepSeek V4 Pro | dev | 11, 11, 10 of 11 | 16, 16, 15 of 18 | 0, 0, 0 |
+| | holdout | 4, 4, 4 of 7 | 10, 9, 10 of 13 | 1, 0, 1 |
+| | full | 15, 15, 14 of 18 | 26, 25, 25 of 31 | 1, 0, 1 |
+
+The gate (holdout at least 6 of 7 kept and 10 of 13 dropped, full set at least 16 of 18 and 22
+of 31, on the worst run) did not pass for either model: noise is now dropped (full set 25 to
+28 of 31, against 17 to 20 in round 1), but both models drop the same three holdout approvals
+in every run, with a durability confidence near zero, so a second opinion on drops cannot
+recover them. 9 (Flash) and 8 (Pro) of the 49 items changed route between runs. Kept facts
+mostly carry the approved meaning; two-rule messages keep both rules in some cases and still
+lose the second in others. Keep the distiller off on such an install until a prompt or model
+passes the gate.
+
+Known context on the same install (read-only: its collection of 17.8k points, built-in
+memory, `SOUL.md`; the labelled items' own captures excluded), dense 0.80 and rerank 1.0
+(bge-m3, bge-reranker-v2-m3): 3 of the 7 already-known items marked known (one each from the
+built-in memory, the collection and `SOUL.md`), none of the 18 must-keep, none of the 31
+noise. Without the reranker, dense 0.80 marks 1 of 7 and 0.75 marks 2 of 7, still with no
+must-keep hit; a rerank threshold of 0 starts marking must-keep items. The same set against an
+empty home and an empty collection marks nothing. Comparing the distilled sentence instead
+of the raw message found no more of the 7.
 
 ### Lane C: mirror of the built-in `memory` tool
 

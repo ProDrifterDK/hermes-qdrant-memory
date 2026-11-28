@@ -887,8 +887,18 @@ an install that does not turn it on):
   and lands in a persisted review queue (`$HERMES_HOME/qdrant_memory/capture/queue.jsonl`).
 - With `capture_distill_enabled: true` (default `false`) an OpenAI-compatible model judges each
   heuristic hit and its surrounding turns: dropped hits never reach the queue, kept ones queue a
-  distilled one-sentence fact cited to the message, and the verdict is the auto route's second
-  signal. Any failure sends the hit to review as without it. See docs/capture.md "Distiller".
+  distilled fact (one or two sentences) cited to the message, and the verdict is the auto
+  route's second signal. Any failure sends the hit to review as without it. See docs/capture.md
+  "Distiller".
+- Known-context dedupe (`capture_known_context`, default `true`): a heuristic hit already held by
+  the user's own sources (live points of the memory collection, the host's built-in
+  `MEMORY.md`/`USER.md`, `SOUL.md`, files in `capture_known_context_files`) is not queued; a
+  match on a stored point merges the citation into it. Missing sources are skipped, so a fresh
+  install marks nothing known.
+- `capture_sensitive_policy` sets, per category the distiller reports (identity, money, security,
+  health, family, third_party), `review` (default: never dropped for being sensitive, never
+  auto-applied) or `drop`. `capture_heuristic_enabled: false` turns the heuristic lane off while
+  the mirror keeps running.
 - `hermes qdrant capture review | approve <id>... | reject <id>...` and the tools
   `qdrant_capture_review`, `qdrant_capture_approve`, `qdrant_capture_reject` (full surface only,
   shown only while capture is on) decide review items, one id or a batch (`ids`: one dry run, then
