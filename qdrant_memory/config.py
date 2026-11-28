@@ -176,6 +176,24 @@ DEFAULTS: dict[str, Any] = {
     "capture_daily_auto_cap": 5,
     # Dense near-duplicate threshold among stored captures (cosine); a match merges the citation.
     "capture_dedupe_threshold": 0.92,
+    # Lane A (the heuristic over the owner's messages): ``false`` turns it off while the mirror
+    # (lane C) keeps running. ``capture_mode`` still gates the whole run.
+    "capture_heuristic_enabled": True,
+    # Owner policy per sensitive category the distiller reports (identity, money, security,
+    # health, family, third_party): ``review`` (the default for every category) never drops an
+    # item for being sensitive and never auto-applies it; ``drop`` drops it, the run report
+    # keeping the reason only. Anything else counts as ``review``. The auto rule's exclusions
+    # (identity, money, security) and the secret drop do not depend on it.
+    "capture_sensitive_policy": {},
+    # Known-context dedupe (capture_known.py): a lane A candidate already present in a source
+    # this user has (the memory collection's live points, the profile's built-in MEMORY.md and
+    # USER.md, SOUL.md, the files listed below) is not queued; a match on a stored point merges
+    # the citation into it. A missing source is skipped. Dense cosine at or above the threshold,
+    # or, with ``session_recall_rerank_url`` set, a rerank score at or above its threshold.
+    "capture_known_context": True,
+    "capture_known_dense_threshold": 0.80,
+    "capture_known_rerank_threshold": 1.0,
+    "capture_known_context_files": [],
     # Lane C: mirror the agent's built-in memory tool writes (target=memory stored, target=user
     # reviewed, replaced/removed text kept as superseded captures). Part of capture run.
     "capture_mirror_builtin_memory": False,
@@ -286,6 +304,8 @@ _BOOL_KEYS = {
     "capture_auto_apply",
     "capture_mirror_builtin_memory",
     "capture_distill_enabled",
+    "capture_heuristic_enabled",
+    "capture_known_context",
 }
 _INT_KEYS = {
     "vector_size",
@@ -328,8 +348,38 @@ _INT_KEYS = {
     "capture_distill_context_chars",
 }
 _CAPTURE_MODES = frozenset({"off", "dry_run", "on"})
-_FLOAT_KEYS = {"auto_recall_rerank_timeout_s", "capture_review_expiry_days", "capture_dedupe_threshold", "capture_distill_timeout_s", "session_prefetch_timeout_s", "session_recall_rerank_timeout_s", "session_recall_inline_catchup_seconds", "decay_rate", "min_raw_score", "min_final_score", "consolidation_duplicate_threshold", "guarded_auto_duplicate_min_confidence", "guarded_auto_learning_min_confidence", "reconsolidation_min_confidence", "manual_store_duplicate_threshold", "lineage_lock_timeout_seconds"}
-_LIST_KEYS = {"index_dirs", "index_extensions", "index_exclude_dirs", "session_recall_exclude_sources", "capture_owner_senders"}
+SENSITIVE_POLICY_CATEGORIES = ("identity", "money", "security", "health", "family", "third_party")
+
+
+def _as_sensitive_policy(value: Any) -> dict[str, str]:
+    """``capture_sensitive_policy`` as ``{category: "drop"}``; every other category is ``review``.
+
+    Only a known category set to ``drop`` survives: a typo, an unknown value or an unknown
+    category falls back to review, so no setting can drop by mistake or relax anything.
+    """
+    if isinstance(value, str):
+        try:
+            value = json.loads(value) if value.strip() else {}
+        except Exception:
+            logger.warning("qdrant_memory.capture_sensitive_policy is not valid JSON; every category is review")
+            return {}
+    if not isinstance(value, Mapping):
+        if value not in (None, {}):
+            logger.warning("qdrant_memory.capture_sensitive_policy must be a mapping; every category is review")
+        return {}
+    policy: dict[str, str] = {}
+    for key, raw in value.items():
+        category = str(key).strip().lower()
+        choice = raw.strip().lower() if isinstance(raw, str) else ""
+        if category not in SENSITIVE_POLICY_CATEGORIES or choice not in ("review", "drop"):
+            logger.warning("qdrant_memory.capture_sensitive_policy %r: %r is not drop|review for a known "
+                           "category; treated as review", key, raw)
+            continue
+        if choice == "drop":
+            policy[category] = "drop"
+    return policy
+_FLOAT_KEYS = {"auto_recall_rerank_timeout_s", "capture_review_expiry_days", "capture_dedupe_threshold", "capture_known_dense_threshold", "capture_known_rerank_threshold", "capture_distill_timeout_s", "session_prefetch_timeout_s", "session_recall_rerank_timeout_s", "session_recall_inline_catchup_seconds", "decay_rate", "min_raw_score", "min_final_score", "consolidation_duplicate_threshold", "guarded_auto_duplicate_min_confidence", "guarded_auto_learning_min_confidence", "reconsolidation_min_confidence", "manual_store_duplicate_threshold", "lineage_lock_timeout_seconds"}
+_LIST_KEYS = {"index_dirs", "index_extensions", "index_exclude_dirs", "session_recall_exclude_sources", "capture_owner_senders", "capture_known_context_files"}
 # Automatic-recall relevance floors. "off" (also "", null, false) disables every one of them.
 # On the legacy score floors 0 disables too (their scores are never negative); on the rerank
 # and cosine floors 0 is a real threshold (rerank logits and cosine can be negative).
@@ -482,6 +532,8 @@ def _as_bool(value: Any, default: bool) -> bool:
 
 def _coerce(key: str, value: Any) -> Any:
     default = DEFAULTS[key]
+    if key == "capture_sensitive_policy":  # before the None shortcut: never hand out the shared default
+        return _as_sensitive_policy(value)
     if value is None:
         return default
     if key in _BOOL_KEYS:

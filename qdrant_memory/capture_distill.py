@@ -60,6 +60,12 @@ VERDICT_KEYS = frozenset({"decision", "fact", "kind", "durable_confidence", "tas
                           "sensitive_category", "drop_reason"})
 MAX_FACT_CHARS = 500  # capture_apply.MAX_EDITED_FACT_CHARS: what an approval may store
 MIN_FACT_WORDS = 3
+# Two sentences, so a message stating two rules keeps both in one reviewable item (one
+# message, one citation, one candidate id); a third is a paragraph and is refused.
+MAX_FACT_SENTENCES = 2
+_ABBREVIATIONS = frozenset({"mr", "mrs", "ms", "dr", "sr", "sra", "srta", "st", "vs", "etc", "e.g", "i.e", "ej",
+                            "p.ej", "approx", "aprox", "no", "nr", "fig", "inc", "ltd", "cf"})
+_BOUNDARY = re.compile(r"(\S*)[.!?]\s+(?=[\"'(¿¡«]?[A-ZÁÉÍÓÚÑÜ])")
 MAX_CONSECUTIVE_FAILURES = 3
 # Context slice: rows before the message, user turns after it, and a ceiling on rows after.
 BEFORE_ROWS = 2
@@ -262,6 +268,18 @@ def user_payload(message: str, context: Mapping[str, Any], heuristic_kind: str) 
 _FENCE = re.compile(r"\A```(?:json)?\s*\n?(.*?)\n?```\s*\Z", re.S)
 
 
+def sentence_count(text: str) -> int:
+    """Sentences in ``text``: a ``.``/``!``/``?`` and a space before a capital, except after a
+    common abbreviation or an initial (decimals and lowercase continuations never count)."""
+    count = 1
+    for match in _BOUNDARY.finditer(text):
+        word = match.group(1).strip("\"'()«»").lower().rstrip(".")
+        if word in _ABBREVIATIONS or (len(word) == 1 and word.isalpha()):
+            continue
+        count += 1
+    return count
+
+
 def parse_verdict(content: Any) -> dict[str, Any]:
     """The validated verdict from the model's message content; ``DistillError`` otherwise."""
     if not isinstance(content, str) or not content.strip():
@@ -307,6 +325,8 @@ def parse_verdict(content: Any) -> dict[str, Any]:
         reason = ""
         if len(fact.split()) < MIN_FACT_WORDS or len(fact) > MAX_FACT_CHARS:
             raise DistillError("invalid_verdict:fact_length")
+        if sentence_count(fact) > MAX_FACT_SENTENCES:
+            raise DistillError("invalid_verdict:fact_sentences")
         if contains_secret(fact):
             raise DistillError("invalid_verdict:fact_secret")
     else:
@@ -436,6 +456,7 @@ class Distiller:
     consecutive_failures: int = 0
     kept: int = 0
     dropped: int = 0
+    overridden: int = 0  # sensitivity drops sent to review by the owner's policy (capture_run)
     failed: dict[str, int] = field(default_factory=dict)
     skipped: dict[str, int] = field(default_factory=dict)
     latency_total_s: float = 0.0
@@ -484,6 +505,6 @@ class Distiller:
     def report(self) -> dict[str, Any]:
         return {"status": "on", "prompt_version": PROMPT_VERSION, "model": self.settings.model,
                 "max_calls": self.settings.max_calls, "timeout_s": self.settings.timeout_s, "calls": self.calls,
-                "kept": self.kept, "dropped": self.dropped, "failed": dict(self.failed),
+                "kept": self.kept, "dropped": self.dropped, "overridden": self.overridden, "failed": dict(self.failed),
                 "skipped": dict(self.skipped), "latency_s": {"total": round(self.latency_total_s, 3),
                                                               "max": round(self.latency_max_s, 3)}}

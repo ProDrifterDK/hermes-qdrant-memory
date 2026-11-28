@@ -45,6 +45,7 @@ from qdrant_memory.capture_apply import write_item
 from qdrant_memory.capture_detect import detect, sensitive_flags
 from qdrant_memory.capture_distill import Distiller, DistillSettings
 from qdrant_memory.capture_distill import opinion as distill_opinion
+from qdrant_memory.capture_known import KnownContext
 from qdrant_memory.capture_queue import (
     CaptureQueue,
     QueueItem,
@@ -75,6 +76,7 @@ from qdrant_memory.capture_reader import (
     save_cursor,
     snapshot_max_id,
 )
+from qdrant_memory.config import _as_bool, _as_sensitive_policy
 from qdrant_memory.extraction_candidates import ExtractionCandidate
 from qdrant_memory.lesson_extractor import contains_secret
 from qdrant_memory.session_origin import QUOTE_MAX_CHARS, SessionOriginRefused, build_session_origin, resolve_span
@@ -182,6 +184,10 @@ class _Run:
         self.mirror_stats: dict[str, Any] | None = None
         self.distill_settings = DistillSettings.from_config(self.config)
         self.distiller = Distiller(self.distill_settings, self.state_db) if self.distill_settings.usable else None
+        self.heuristic_enabled = _as_bool(self.config.get("capture_heuristic_enabled", True), True)
+        self.sensitive_policy = _as_sensitive_policy(self.config.get("capture_sensitive_policy"))
+        self.known = (KnownContext(provider, self.config, self.home, errors=self.errors)
+                      if _as_bool(self.config.get("capture_known_context", True), True) else None)
 
     # --- reading ----------------------------------------------------------------------
 
@@ -274,9 +280,27 @@ class _Run:
             self.drop("already_stored", **{k: candidate[k] for k in ("lane", "kind", "session_id", "msg_id",
                                                                     "candidate_id")})
             return
+        if self.known is not None:
+            # Before the distiller: no call is spent on what the user's sources already hold, and
+            # the step works for a user without a distiller. The raw message is what is compared.
+            hit = self.known.match(candidate["fact"])
+            if hit is not None:
+                self.known_route(candidate, hit)
+                return
         second_signal = None
         if self.distiller is not None:
             verdict = self.distill(candidate, ctx)
+            category = str((verdict or {}).get("sensitive_category") or "none")
+            if verdict is not None and self.sensitive_policy.get(category) == "drop":
+                # The owner's policy for this category: dropped, the report keeps the reason only.
+                self.drop(f"sensitive_policy:{category}", lane=candidate["lane"], candidate_id=cid)
+                return
+            if verdict is not None and verdict["decision"] == "drop" and verdict["drop_reason"] == "personal_data":
+                # Policy review: an item is never dropped for being sensitive. It goes to review
+                # as without the distiller (the message, no second signal).
+                candidate["distill"].update(status="overridden", reason="sensitive_review")
+                self.distiller.overridden += 1
+                verdict = None
             if verdict is not None and verdict["decision"] == "drop":
                 # Never queued: the report keeps the id and the enum reason, no text.
                 self.drop(f"distill_drop:{verdict['drop_reason']}", lane=candidate["lane"], candidate_id=cid,
@@ -284,7 +308,13 @@ class _Run:
                 return
             if verdict is not None and "original_fact" in candidate:
                 second_signal = distill_opinion(verdict)
-        near = self.near_capture(candidate["fact"])
+        near = None
+        # The distilled sentence and the raw message both: a near-duplicate message still merges
+        # when the distiller rewrote it.
+        for text in dict.fromkeys([candidate["fact"], candidate.get("original_fact") or candidate["fact"]]):
+            found = self.near_capture(text)
+            if found and (near is None or found[1] > near[1]):
+                near = found
         if near:
             cited = {c.get("uids_sha256") for c in ((near[2].get("session_origin") or {}).get("citations") or [])}
             if candidate["citation"].get("uids_sha256") in cited:
@@ -301,6 +331,22 @@ class _Run:
                 candidate["route"] = "auto"
         pending_facts.setdefault(key, (cid, candidate["citation"].get("uids_sha256")))
         self.candidates.append(candidate)
+
+    def known_route(self, candidate: dict[str, Any], hit: Any) -> None:
+        """A candidate the user's sources already hold: merged into the stored point, or dropped."""
+        keys = ("lane", "kind", "session_id", "msg_id", "candidate_id")
+        if hit.point_id:
+            cited = {c.get("uids_sha256") for c in (((hit.payload or {}).get("session_origin") or {}).get("citations")
+                                                     or [])}
+            if candidate["citation"].get("uids_sha256") in cited:
+                self.drop("compaction_clone", **{k: candidate[k] for k in keys})
+                return
+            self.candidates.append({**candidate, "route": "merge_point", "into": hit.point_id,
+                                    "score": round(hit.score, 4), "known": hit.summary(),
+                                    "merge_rule": "dedupe:known_context"})
+            return
+        self.drop(f"known_context:{hit.kind}", lane=candidate["lane"], candidate_id=candidate["candidate_id"],
+                  known=hit.summary())
 
     def distill(self, candidate: dict[str, Any], ctx: Any) -> dict[str, Any] | None:
         """Ask the distiller; on ``keep`` the candidate carries the distilled sentence.
@@ -432,7 +478,7 @@ class _Run:
         candidate["outcome"] = "merged"
         self.queue.append(audit_event("merged", candidate["candidate_id"], now=self.now, into=candidate["into"],
                                       run_id=self.run_id, citation={**candidate["citation"]}, lane=candidate["lane"],
-                                      kind=candidate["kind"], rule="dedupe:dense"))
+                                      kind=candidate["kind"], rule=candidate.get("merge_rule", "dedupe:dense")))
 
     def apply_all(self) -> None:
         cap = int(self.config.get("capture_daily_auto_cap", 5))
@@ -478,7 +524,7 @@ class _Run:
         kept = [c for c in self.candidates if c["route"] != "drop"]
         safe_keys = ("candidate_id", "lane", "kind", "route", "rule_ids", "session_id", "msg_id", "point_id", "into",
                      "sensitive", "outcome", "reason", "auto_verdict", "target", "op", "gate", "score", "rule",
-                     "distill")
+                     "distill", "known")
         rows = []
         for c in self.candidates:
             row = {k: c[k] for k in safe_keys if k in c and c[k] not in (None, "", [])}
@@ -489,7 +535,10 @@ class _Run:
         return {
             "schema": RUN_SCHEMA, "run_id": self.run_id, "started_at": utc_iso(started), "finished_at": utc_iso(),
             "mode": self.config.get("capture_mode"), "apply": self.apply, "since_days": self.since_days,
+            "heuristic_enabled": self.heuristic_enabled,
             "mirror_enabled": bool(self.config.get("capture_mirror_builtin_memory")),
+            "sensitive_policy": dict(self.sensitive_policy),
+            "known_context": self.known.report() if self.known is not None else {"status": "off"},
             "auto_apply": bool(self.config.get("capture_auto_apply")),
             "daily_auto_cap": int(self.config.get("capture_daily_auto_cap", 5)),
             "cursor": {"before": before, "upto": upto, "after": cursor_after, "advanced": cursor_after != before},
@@ -547,7 +596,8 @@ def run_capture(provider: Any, *, apply: bool = False, since_days: float | None 
                          (cid, (item.queued.get("citation") or {}).get("uids_sha256"))
                          for cid, item in items.items()
                          if item.status == "pending" and item.queued.get("lane") == "heuristic"}
-        run.lane_a(before, upto, since_ts, items, pending_facts)
+        if run.heuristic_enabled:
+            run.lane_a(before, upto, since_ts, items, pending_facts)
         if provider._config.get("capture_mirror_builtin_memory"):
             from qdrant_memory.capture_mirror import mirror_lane
 
