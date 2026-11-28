@@ -2477,11 +2477,15 @@ def _execute_capture_decision(args: Namespace, stdout, provider_factory: Callabl
         raise CliUsageError("capture review/approve/reject need the provider")
     provider = provider_factory()
     sub = args.capture_subcommand
+    raw_ids = getattr(args, "id", "") or ""
+    idents = [str(i) for i in raw_ids] if isinstance(raw_ids, (list, tuple)) else [str(raw_ids)]
     if sub == "review":
         result = provider.capture_review(offset=int(getattr(args, "offset", 0) or 0),
                                          limit=int(getattr(args, "limit", 10) or 10))
+    elif len(idents) > 1:
+        return _execute_capture_batch(args, stdout, provider, sub, idents)
     else:
-        ident = str(getattr(args, "id", "") or "")
+        ident = idents[0]
         decide = (functools.partial(provider.capture_approve, fact=getattr(args, "fact", None))
                   if sub == "approve" else provider.capture_reject)
         # One process per command: a live decision runs its own dry run first (the explicit
@@ -2495,6 +2499,41 @@ def _execute_capture_decision(args: Namespace, stdout, provider_factory: Callabl
         return 1
     _print_payload(payload, args, stdout, _format_capture_review if sub == "review" else _format_capture_decision)
     return 0
+
+
+def _format_capture_batch(payload: dict[str, Any]) -> str:
+    verb = payload.get("decision")
+    lines = [f"{'Dry run: ' if payload.get('dry_run') else ''}{verb} {payload.get('ok', 0)} of "
+             f"{payload.get('count', 0)} item(s); {payload.get('failed', 0)} refused"]
+    for result in payload.get("results") or []:
+        short = result.get("short_id") or str(result.get("id") or "")[:12]
+        if result.get("error"):
+            lines.append(f"  [{short}] refused: {result['error']}")
+            continue
+        fact = " ".join(str(result.get("fact") or "").split())[:120]
+        state = ("would " + str(verb) if payload.get("dry_run") else
+                 "stored" if result.get("saved") else "rejected" if result.get("rejected") else "not stored")
+        lines.append(f"  [{short}] {state}{': ' + fact if fact else ''}")
+    if payload.get("dry_run") and payload.get("ok"):
+        lines.append("Run again with the same ids and --no-dry-run --approve to apply.")
+    return "\n".join(lines)
+
+
+def _execute_capture_batch(args: Namespace, stdout, provider: Any, sub: str, idents: list[str]) -> int:
+    """Several ids: one batch dry run, then (with --no-dry-run --approve) the live batch of the same ids."""
+    if sub == "approve" and getattr(args, "fact", None) is not None:
+        _print_cli_error("--fact applies to one id only; approve items with their own fact one at a time", args,
+                         sys.stderr)
+        return 2
+    payload = json.loads(provider.capture_decide_batch(sub, idents, dry_run=True, actor="cli"))
+    if not payload.get("error") and not getattr(args, "dry_run", True):
+        payload = json.loads(provider.capture_decide_batch(sub, idents, dry_run=False,
+                                                           approve=bool(getattr(args, "approve", False)), actor="cli"))
+    if payload.get("error"):
+        _print_cli_error(str(payload["error"]), args, sys.stderr)
+        return 1
+    _print_payload(payload, args, stdout, _format_capture_batch)
+    return 1 if payload.get("failed") else 0
 
 
 def _format_capture_run(payload: dict[str, Any]) -> str:

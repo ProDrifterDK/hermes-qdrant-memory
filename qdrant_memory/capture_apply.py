@@ -22,7 +22,7 @@ import json
 import time
 from typing import Any
 
-from qdrant_memory.capture_queue import QueueItem, point_id_for, sha256_text
+from qdrant_memory.capture_queue import QueueItem, edited_write, original_fact_sha256, point_id_for, sha256_text
 from qdrant_memory.extraction_candidates import ExtractionCandidate
 from qdrant_memory.session_origin import (
     MAX_CITATIONS,
@@ -60,17 +60,8 @@ def with_fact(item: QueueItem, fact: str) -> QueueItem:
     keeps a digest of the queued text, never the text itself.
     """
     queued = copy.deepcopy(item.queued)
-    edit_marks = {"capture_fact_edited": True, "capture_original_fact_sha256": queued.get("fact_sha256")
-                  or sha256_text(item.fact)}
-    write = queued.get("write") or {}
-    if write.get("path") == "extraction_approval":
-        payload = write["candidate"]["proposed_payload"]
-        payload["text"] = fact
-        payload.pop("claim_text", None)
-        payload.update(edit_marks)
-    elif write.get("path") == "manual_store":
-        write["text"] = fact
-        write["extra_payload"] = {**(write.get("extra_payload") or {}), **edit_marks}
+    # A distilled item's original is the owner's message, not the distilled sentence.
+    queued["write"] = edited_write(queued.get("write") or {}, fact, original_fact_sha256(item.queued))
     queued["fact"] = fact
     queued["fact_sha256"] = sha256_text(fact)
     return QueueItem(item.candidate_id, queued, list(item.history), item.status,

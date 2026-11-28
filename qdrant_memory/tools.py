@@ -683,9 +683,16 @@ _CAPTURE_ID_PROPERTY = {
 }
 _CAPTURE_DECIDE_PROPERTIES = {
     "id": _CAPTURE_ID_PROPERTY,
+    "ids": {"type": "array", "items": {"type": "string"}, "maxItems": 50, "description": (
+        "Several capture item ids (full or 12-character short ids, at most 50) instead of id. Results come back "
+        "per id; one failing id does not stop the others.")},
     "dry_run": {"type": "boolean", "description": "When true (default), show what would happen without writing."},
     "approve": {"type": "boolean", "description": "Required true when dry_run=false."},
 }
+_CAPTURE_DRY_RUN_FIRST = (
+    "Always call it first with dry_run=true (the default) for the same id or ids, show the preview to the owner, "
+    "then repeat with dry_run=false and approve=true: a live call decides only the ids whose dry run ran first in "
+    "this session. Pass ids to review a batch: one batch dry run, then one live call with the same ids.")
 
 CAPTURE_REVIEW_SCHEMA = {
     "name": "qdrant_capture_review",
@@ -706,29 +713,30 @@ CAPTURE_REVIEW_SCHEMA = {
 CAPTURE_APPROVE_SCHEMA = {
     "name": "qdrant_capture_approve",
     "description": (
-        "Approve exactly one pending capture item, only when the owner asked for it. Dry-run defaults to true "
-        "and re-verifies the cited message; live approval requires approve=true and a prior dry run of the same "
-        "id and the same fact. Heuristic items queue the owner's whole message: propose a distilled one-sentence "
-        "fact (what holds from now on, without greetings, praise or the request itself), show it to the owner, "
-        "and pass the sentence they accept as fact. The citation stays the original message. The fact is stored "
-        "with the captured conversation as its origin. Refused in cron sessions."
+        "Approve pending capture items, only when the owner asked for it. " + _CAPTURE_DRY_RUN_FIRST + " The dry "
+        "run re-verifies the cited message, and so does the live call. Items marked distilled already carry a "
+        "one-sentence fact (original_fact is the owner's message): approving without fact stores that sentence. "
+        "Other heuristic items queue the owner's whole message: propose a distilled one-sentence fact (what holds "
+        "from now on, without greetings, praise or the request itself), show it to the owner, and pass the "
+        "sentence they accept as fact, one id per call (the dry run must carry the same fact). The citation stays "
+        "the original message. Refused in cron sessions."
     ),
     "parameters": {"type": "object", "properties": {
         **_CAPTURE_DECIDE_PROPERTIES,
         "fact": {"type": "string", "description": (
             "Optional one-sentence statement to store instead of the queued text (at most 500 characters), "
-            "written by the agent or the owner at approval time. Omit it to store the queued text as is.")},
-    }, "required": ["id"], "additionalProperties": False},
+            "written by the agent or the owner at approval time; only with a single id. Omit it to store the "
+            "queued text as is.")},
+    }, "additionalProperties": False},
 }
 
 CAPTURE_REJECT_SCHEMA = {
     "name": "qdrant_capture_reject",
     "description": (
-        "Reject exactly one pending capture item, only when the owner asked for it. Nothing is written to "
-        "memory. Dry-run defaults to true; live rejection requires approve=true. Refused in cron sessions."
+        "Reject pending capture items, only when the owner asked for it. Nothing is written to memory. "
+        + _CAPTURE_DRY_RUN_FIRST + " Refused in cron sessions."
     ),
-    "parameters": {"type": "object", "properties": _CAPTURE_DECIDE_PROPERTIES, "required": ["id"],
-                   "additionalProperties": False},
+    "parameters": {"type": "object", "properties": _CAPTURE_DECIDE_PROPERTIES, "additionalProperties": False},
 }
 
 TOOL_SCHEMAS = [

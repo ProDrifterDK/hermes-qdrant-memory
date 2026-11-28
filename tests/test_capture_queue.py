@@ -107,7 +107,7 @@ def test_live_approval_needs_a_dry_run_of_the_same_id_and_approve_true(world):
     cid = _queue_heuristic(world)["candidate_id"]
     provider = _provider(world)
     refused = call(provider, "qdrant_capture_approve", id=cid, dry_run=False, approve=True)
-    assert "dry-run" in refused["error"]
+    assert "no matching dry run" in refused["error"] and "dry_run=true" in refused["error"]
     call(provider, "qdrant_capture_approve", id=cid)
     assert "approve=true" in call(provider, "qdrant_capture_approve", id=cid, dry_run=False)["error"]
     assert world["qdrant"].writes == []

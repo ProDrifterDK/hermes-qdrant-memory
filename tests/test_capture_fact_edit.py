@@ -171,9 +171,9 @@ def test_the_live_text_must_be_the_previewed_text(world):
     call(provider, "qdrant_capture_approve", id=cid, fact=DISTILLED)
     swapped = call(provider, "qdrant_capture_approve", id=cid, fact="A different sentence the owner never saw.",
                    dry_run=False, approve=True)
-    assert "dry-run" in swapped["error"]
+    assert "no matching dry run" in swapped["error"]
     raw_live = call(provider, "qdrant_capture_approve", id=cid, dry_run=False, approve=True)
-    assert "dry-run" in raw_live["error"]
+    assert "no matching dry run" in raw_live["error"]
     assert world["qdrant"].writes == []
 
 
@@ -227,7 +227,7 @@ def test_tool_schema_offers_fact_and_tells_the_agent_to_distil():
 
     props = CAPTURE_APPROVE_SCHEMA["parameters"]["properties"]
     assert props["fact"]["type"] == "string"
-    assert "fact" not in CAPTURE_APPROVE_SCHEMA["parameters"]["required"]
+    assert "fact" not in CAPTURE_APPROVE_SCHEMA["parameters"].get("required", [])
     assert "one-sentence" in CAPTURE_APPROVE_SCHEMA["description"]
     assert "fact" not in CAPTURE_REJECT_SCHEMA["parameters"]["properties"]
 

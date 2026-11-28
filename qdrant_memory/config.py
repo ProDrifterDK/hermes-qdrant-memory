@@ -181,6 +181,20 @@ DEFAULTS: dict[str, Any] = {
     "capture_mirror_builtin_memory": False,
     # Language of ``hermes qdrant capture digest``: en or es.
     "capture_digest_language": "en",
+    # Capture distiller (lane A's second signal, capture_distill.py), off by default. When on,
+    # each heuristic candidate is judged by an OpenAI-compatible chat-completions endpoint
+    # (``capture_distill_url`` is the base URL ending in /v1): dropped candidates never enter the
+    # queue, kept ones queue a distilled one-sentence fact cited to the message. Any failure
+    # queues the message for review as without it. Calls are sequential, each bounded by the
+    # timeout, at most ``capture_distill_max_calls`` per run.
+    "capture_distill_enabled": False,
+    "capture_distill_url": "",
+    "capture_distill_model": "",
+    "capture_distill_api_key": "",
+    "capture_distill_timeout_s": 60.0,
+    "capture_distill_max_calls": 40,
+    # Characters kept from each context row sent with a candidate.
+    "capture_distill_context_chars": 1500,
     "session_prefetch_candidates": 32,
     "session_prefetch_timeout_s": 2.0,
     # Lane relevance floors: a reranked excerpt needs at least min_rerank_score, a dense-ordered
@@ -271,6 +285,7 @@ _BOOL_KEYS = {
     "session_expand_enabled",
     "capture_auto_apply",
     "capture_mirror_builtin_memory",
+    "capture_distill_enabled",
 }
 _INT_KEYS = {
     "vector_size",
@@ -309,9 +324,11 @@ _INT_KEYS = {
     "session_prefetch_total_chars",
     "session_prefetch_candidates",
     "capture_daily_auto_cap",
+    "capture_distill_max_calls",
+    "capture_distill_context_chars",
 }
 _CAPTURE_MODES = frozenset({"off", "dry_run", "on"})
-_FLOAT_KEYS = {"auto_recall_rerank_timeout_s", "capture_review_expiry_days", "capture_dedupe_threshold", "session_prefetch_timeout_s", "session_recall_rerank_timeout_s", "session_recall_inline_catchup_seconds", "decay_rate", "min_raw_score", "min_final_score", "consolidation_duplicate_threshold", "guarded_auto_duplicate_min_confidence", "guarded_auto_learning_min_confidence", "reconsolidation_min_confidence", "manual_store_duplicate_threshold", "lineage_lock_timeout_seconds"}
+_FLOAT_KEYS = {"auto_recall_rerank_timeout_s", "capture_review_expiry_days", "capture_dedupe_threshold", "capture_distill_timeout_s", "session_prefetch_timeout_s", "session_recall_rerank_timeout_s", "session_recall_inline_catchup_seconds", "decay_rate", "min_raw_score", "min_final_score", "consolidation_duplicate_threshold", "guarded_auto_duplicate_min_confidence", "guarded_auto_learning_min_confidence", "reconsolidation_min_confidence", "manual_store_duplicate_threshold", "lineage_lock_timeout_seconds"}
 _LIST_KEYS = {"index_dirs", "index_extensions", "index_exclude_dirs", "session_recall_exclude_sources", "capture_owner_senders"}
 # Automatic-recall relevance floors. "off" (also "", null, false) disables every one of them.
 # On the legacy score floors 0 disables too (their scores are never negative); on the rerank
