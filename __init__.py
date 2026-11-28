@@ -231,6 +231,16 @@ def _json_error(message: str) -> str:
     return json.dumps({"error": message})
 
 
+# At most this many ids per qdrant_capture_approve / qdrant_capture_reject call.
+CAPTURE_BATCH_MAX = 50
+
+
+def _capture_missing_dry_run(tool: str, short_id: str, same: str) -> str:
+    """The refusal of a live decision without its dry run, with the next step spelled out."""
+    return (f"no matching dry run for capture item {short_id} in this session: call {tool} with dry_run=true and "
+            f"{same} first, show the preview to the owner, then repeat the call with dry_run=false and approve=true")
+
+
 def _hash_value(value: str) -> str:
     if not value:
         return ""
@@ -1930,7 +1940,7 @@ class QdrantMemoryProvider(MemoryProvider):
         dry run previewed.
         """
         from qdrant_memory.capture_apply import normalize_edited_fact, with_fact, write_item
-        from qdrant_memory.capture_queue import audit_event, citation_digest, sha256_text
+        from qdrant_memory.capture_queue import audit_event, citation_digest, original_fact_sha256, sha256_text
 
         refusal = self._capture_refusal(decides=True)
         if refusal:
@@ -1939,7 +1949,10 @@ class QdrantMemoryProvider(MemoryProvider):
         if error:
             return error
         cid = item.candidate_id
-        original_sha = str(item.queued.get("fact_sha256") or sha256_text(item.fact))
+        # A distilled item (capture distiller) already stores a sentence other than the message:
+        # its original is the message, whether or not the owner edits the sentence again.
+        original_sha = original_fact_sha256(item.queued)
+        distilled = item.distilled
         edited = fact is not None
         if edited:
             try:
@@ -1952,18 +1965,20 @@ class QdrantMemoryProvider(MemoryProvider):
             if not approve:
                 return _json_error("approve=true is required when dry_run=false")
             if review_key not in self._reviewed_capture_ids:
-                return _json_error("dry-run preview is required before live capture approval (with the same fact)")
+                return _json_error(_capture_missing_dry_run("qdrant_capture_approve", item.short_id,
+                                                            "the same id(s) and the same fact"))
         result = write_item(self, item, dry_run=dry_run, approve=approve, approval=True)
         if "error" in result:
             return _json_error(result["error"])
-        base = {"id": cid, "short_id": item.short_id, "fact": item.fact, "fact_edited": edited,
+        base = {"id": cid, "short_id": item.short_id, "fact": item.fact, "fact_edited": edited or distilled,
                 "lane": item.queued.get("lane"), "kind": item.queued.get("kind"), **result}
         if dry_run:
             self._reviewed_capture_ids.add(review_key)
             base["citation_check"] = {"status": "verified"}
             return json.dumps(base)
         self._reviewed_capture_ids.discard(review_key)
-        edit_fields: dict[str, Any] = {"fact_edited": True, "original_fact_sha256": original_sha} if edited else {}
+        edit_fields: dict[str, Any] = ({"fact_edited": True, "original_fact_sha256": original_sha}
+                                       if edited or distilled else {})
         queue = self._capture_queue()
         approved = audit_event("approved", cid, actor=actor, approver_session_id=self._session_id or "",
                                approver_platform=self._platform or "", lane=item.queued.get("lane"),
@@ -1997,12 +2012,49 @@ class QdrantMemoryProvider(MemoryProvider):
         if not approve:
             return _json_error("approve=true is required when dry_run=false")
         if cid not in self._reviewed_capture_reject_ids:
-            return _json_error("dry-run preview is required before live capture rejection")
+            return _json_error(_capture_missing_dry_run("qdrant_capture_reject", item.short_id, "the same id(s)"))
         self._reviewed_capture_reject_ids.discard(cid)
         self._capture_queue().append(audit_event(
             "rejected", cid, actor=actor, approver_session_id=self._session_id or "",
             approver_platform=self._platform or "", lane=item.queued.get("lane"), kind=item.queued.get("kind")))
         return json.dumps({"dry_run": False, "rejected": True, "id": cid, "short_id": item.short_id})
+
+    def capture_decide_batch(self, decision: str, idents: list[str], *, dry_run: bool = True, approve: bool = False,
+                             actor: str = "tool") -> str:
+        """Approve or reject several items, one result per id; one bad id never stops the rest.
+
+        Each id goes through the single-item route (``capture_approve`` / ``capture_reject``),
+        so the guarantees are the same: a live decision only for an id whose dry run (same id,
+        no edited fact) ran earlier in this process, and approval re-verifies each citation.
+        Ids are resolved first, so a short id and its full id are decided once.
+        """
+        from qdrant_memory.capture_queue import CaptureQueueError
+
+        refusal = self._capture_refusal(decides=True)
+        if refusal:
+            return refusal
+        decide = self.capture_approve if decision == "approve" else self.capture_reject
+        queue = self._capture_queue()
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for ident in idents:
+            try:
+                cid = queue.find(str(ident)).candidate_id
+            except CaptureQueueError as exc:
+                results.append({"id": str(ident), "error": str(exc)})
+                continue
+            if cid in seen:
+                continue
+            seen.add(cid)
+            outcome = json.loads(decide(cid, dry_run=dry_run, approve=approve, actor=actor))
+            results.append({"id": cid, **outcome})
+        ok = sum(1 for result in results if "error" not in result)
+        payload: dict[str, Any] = {"dry_run": dry_run, "decision": decision, "count": len(results), "ok": ok,
+                                   "failed": len(results) - ok, "results": results}
+        if dry_run and ok:
+            payload["next"] = (f"show these previews to the owner; to {decision} them call qdrant_capture_{decision} "
+                               "again with the same ids, dry_run=false and approve=true")
+        return json.dumps(payload)
 
     def _tool_capture(self, tool_name: str, args: dict[str, Any]) -> str:
         if tool_name == "qdrant_capture_review":
@@ -2010,11 +2062,29 @@ class QdrantMemoryProvider(MemoryProvider):
                 return self.capture_review(offset=int(args.get("offset") or 0), limit=int(args.get("limit") or 10))
             except (TypeError, ValueError):
                 return _json_error("offset and limit must be integers")
-        ident = str(args.get("id") or "").strip()
-        if not ident:
-            return _json_error("id is required")
         dry_run = parse_bool_arg(args.get("dry_run"), default=True)
         approve = parse_bool_arg(args.get("approve"), default=False)
+        if args.get("ids") is not None:
+            ids = args.get("ids")
+            if args.get("id"):
+                return _json_error("pass either id or ids, not both")
+            if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                return _json_error("ids must be a list of capture item ids")
+            ids = [i.strip() for i in ids if i.strip()]
+            if not ids:
+                return _json_error("ids must name at least one capture item")
+            if len(ids) > CAPTURE_BATCH_MAX:
+                return _json_error(f"ids may name at most {CAPTURE_BATCH_MAX} items per call")
+            if tool_name == "qdrant_capture_approve" and args.get("fact") is not None:
+                if len(ids) != 1:
+                    return _json_error("fact applies to one id only: approve items with their own fact one at a time")
+                return self.capture_approve(ids[0], dry_run=dry_run, approve=approve, actor="tool",
+                                            fact=str(args.get("fact")))
+            decision = "approve" if tool_name == "qdrant_capture_approve" else "reject"
+            return self.capture_decide_batch(decision, ids, dry_run=dry_run, approve=approve, actor="tool")
+        ident = str(args.get("id") or "").strip()
+        if not ident:
+            return _json_error("id (or ids) is required")
         if tool_name == "qdrant_capture_approve":
             fact = args.get("fact")
             return self.capture_approve(ident, dry_run=dry_run, approve=approve, actor="tool",

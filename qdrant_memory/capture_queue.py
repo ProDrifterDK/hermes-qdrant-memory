@@ -30,6 +30,7 @@ Qdrant point an extraction-path candidate becomes is the UUID of its first 128 b
 from __future__ import annotations
 
 import calendar
+import copy
 import fcntl
 import hashlib
 import json
@@ -154,6 +155,32 @@ def heuristic_write(*, session_id: str, msg_id: int, kind: str, fact: str, rule_
         "confidence": HEURISTIC_CONFIDENCE, "risk": "low"}}
 
 
+def edited_write(write: Mapping[str, Any], fact: str, original_sha256: str) -> dict[str, Any]:
+    """A copy of ``write`` that stores ``fact`` instead of the queued text, marked as edited.
+
+    The stored payload says the text was edited and keeps the digest of the original text (the
+    owner's message), never the text itself. Used for an approval-time ``fact`` and for a
+    distilled fact queued by the capture distiller.
+    """
+    out = copy.deepcopy(dict(write))
+    marks = {"capture_fact_edited": True, "capture_original_fact_sha256": original_sha256}
+    if out.get("path") == "extraction_approval":
+        payload = out["candidate"]["proposed_payload"]
+        payload["text"] = fact
+        payload.pop("claim_text", None)
+        payload.update(marks)
+    elif out.get("path") == "manual_store":
+        out["text"] = fact
+        out["extra_payload"] = {**(out.get("extra_payload") or {}), **marks}
+    return out
+
+
+def original_fact_sha256(queued: Mapping[str, Any]) -> str:
+    """The digest of the owner's original text: the message a distilled item was made from, else
+    the queued fact."""
+    return str(queued.get("original_fact_sha256") or queued.get("fact_sha256") or sha256_text(queued.get("fact") or ""))
+
+
 def manual_write(*, text: str, tags: Iterable[str], importance: int = 5,
                  extra_payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Inputs of the manual store path (producer ``manual_store``, basis ``agent_proposed``)."""
@@ -164,17 +191,24 @@ def manual_write(*, text: str, tags: Iterable[str], importance: int = 5,
 def queued_event(*, run_id: str, lane: str, kind: str, route: str, session_id: str, msg_id: int, fact: str,
                  citation: Mapping[str, Any], rule_ids: Iterable[str], write: Mapping[str, Any],
                  target: str = "memory", op: str = "", sensitive: Iterable[str] = (), expiry_days: float = 21,
-                 now: float | None = None, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                 now: float | None = None, extra: Mapping[str, Any] | None = None,
+                 original_fact: str | None = None) -> dict[str, Any]:
+    """The ``queued`` event. ``original_fact`` (a distilled item): the owner's message the
+    ``fact`` was distilled from; the candidate id stays the message's, so dedupe and reruns see
+    the same item whatever the sentence."""
     if route not in ROUTES:
         raise ValueError(f"route must be one of {ROUTES}")
     clock = time.time() if now is None else float(now)
-    cid = capture_id(session_id, msg_id, kind, fact)
+    cid = capture_id(session_id, msg_id, kind, fact if original_fact is None else original_fact)
     event: dict[str, Any] = {
         "schema": QUEUE_SCHEMA, "event": "queued", "at": utc_iso(clock), "candidate_id": cid, "run_id": run_id,
         "lane": lane, "kind": kind, "route": route, "session_id": session_id, "msg_id": int(msg_id),
         "target": target, "op": op, "rule_ids": sorted(set(rule_ids)), "sensitive": sorted(set(sensitive)),
         "citation": citation_ids(citation), "fact": fact, "fact_sha256": sha256_text(fact), "write": dict(write),
     }
+    if original_fact is not None:
+        event["original_fact"] = original_fact
+        event["original_fact_sha256"] = sha256_text(original_fact)
     if route == "review":
         event["expires_at"] = utc_iso(clock + float(expiry_days) * DAY)
     if extra:
@@ -225,13 +259,21 @@ class QueueItem:
         expiry = self.expires_at
         return self.status == "pending" and expiry is not None and (time.time() if now is None else now) >= expiry
 
+    @property
+    def distilled(self) -> bool:
+        return "original_fact" in self.queued
+
     def summary(self) -> dict[str, Any]:
         q = self.queued
-        return {"id": self.candidate_id, "short_id": self.short_id, "status": self.status, "route": self.route,
-                "lane": q.get("lane"), "kind": q.get("kind"), "target": q.get("target"), "op": q.get("op"),
-                "fact": self.fact, "session_id": q.get("session_id"), "msg_id": q.get("msg_id"),
-                "queued_at": q.get("at"), "expires_at": q.get("expires_at"), "sensitive": q.get("sensitive", []),
-                "extra_citations": len(self.extra_citations), "point_id": self.point_id or None}
+        out = {"id": self.candidate_id, "short_id": self.short_id, "status": self.status, "route": self.route,
+               "lane": q.get("lane"), "kind": q.get("kind"), "target": q.get("target"), "op": q.get("op"),
+               "fact": self.fact, "session_id": q.get("session_id"), "msg_id": q.get("msg_id"),
+               "queued_at": q.get("at"), "expires_at": q.get("expires_at"), "sensitive": q.get("sensitive", []),
+               "extra_citations": len(self.extra_citations), "point_id": self.point_id or None}
+        if self.distilled:  # the proposed sentence came from the distiller; the message is the citation
+            out["distilled"] = True
+            out["original_fact"] = str(q.get("original_fact") or "")
+        return out
 
 
 class CaptureQueue:

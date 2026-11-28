@@ -613,17 +613,18 @@ def _register_capture(subcommands) -> None:
     review.add_argument("--offset", type=int, default=0, help="Items to skip. Default: 0.")
     review.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
 
-    for name, text in (("approve", "Approve one review item: re-verify its cited message, then store it. "
+    for name, text in (("approve", "Approve review items: re-verify each cited message, then store it. "
                                    "Dry-run by default."),
-                       ("reject", "Reject one review item (an event; nothing is written to memory). "
+                       ("reject", "Reject review items (an event; nothing is written to memory). "
                                   "Dry-run by default.")):
         decide = capture_subcommands.add_parser(name, help=text)
         decide.set_defaults(qdrant_subcommand="capture")
-        decide.add_argument("id", help="Capture item id: the full id or its 12-character short id.")
+        decide.add_argument("id", nargs="+", help="Capture item ids: full ids or their 12-character short ids "
+                                                  "(at most 50). Each is decided on its own.")
         if name == "approve":
             decide.add_argument("--fact", default=None, metavar="TEXT",
-                                help="Store this one-sentence statement instead of the queued text. The citation "
-                                     "still points at the queued message; the audit records the edit.")
+                                help="Store this one-sentence statement instead of the queued text (one id only). "
+                                     "The citation still points at the queued message; the audit records the edit.")
         _add_dry_run_flags(decide)
         decide.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
 

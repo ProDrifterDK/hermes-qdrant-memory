@@ -192,3 +192,101 @@ def make_provider(home: Path, state_db: Path, qdrant: MemQdrant | None = None, *
 
 def call(provider, tool: str, **args) -> dict[str, Any]:
     return json.loads(provider.handle_tool_call(tool, args))
+
+
+# --- a local OpenAI-compatible chat endpoint for the distiller --------------------------------
+
+
+def verdict(decision="keep", fact="The owner keeps the nightly backups on the second disk.", kind="invariant",
+            durable_confidence=0.95, task_scoped=False, reversed_=False, sensitive_category="none",
+            drop_reason="") -> dict[str, Any]:
+    return {"decision": decision, "fact": fact, "kind": kind, "durable_confidence": durable_confidence,
+            "task_scoped": task_scoped, "reversed": reversed_, "sensitive_category": sensitive_category,
+            "drop_reason": drop_reason}
+
+
+class FakeChat:
+    """A real HTTP server on 127.0.0.1 answering ``POST /v1/chat/completions``.
+
+    ``reply`` decides each answer from the request's user content: a dict (a verdict, sent as
+    the message content), a str (sent as the content verbatim), ``("sleep", seconds)`` (answers
+    late), ``("status", code)`` or ``("close", None)`` (drops the connection). Requests are kept
+    in ``requests`` (decoded bodies); ``max_active`` is the highest number served at once.
+    """
+
+    def __init__(self, reply=None) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.reply = reply if reply is not None else (lambda user: verdict())
+        self.requests: list[dict[str, Any]] = []
+        self.active = 0
+        self.max_active = 0
+        lock = threading.Lock()
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002 - quiet
+                pass
+
+            def do_POST(self):  # noqa: N802
+                import time as _time
+
+                with lock:
+                    fake.active += 1
+                    fake.max_active = max(fake.max_active, fake.active)
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                    body["_path"] = self.path
+                    body["_auth"] = self.headers.get("Authorization")
+                    fake.requests.append(body)
+                    user = next((m["content"] for m in body.get("messages", []) if m.get("role") == "user"), "")
+                    answer = fake.reply(user)
+                    if isinstance(answer, tuple) and answer[0] == "sleep":
+                        _time.sleep(answer[1])
+                        answer = verdict()
+                    if isinstance(answer, tuple) and answer[0] == "close":
+                        self.close_connection = True
+                        return
+                    if isinstance(answer, tuple) and answer[0] == "status":
+                        self.send_response(answer[1])
+                        self.end_headers()
+                        return
+                    content = answer if isinstance(answer, str) else json.dumps(answer)
+                    data = json.dumps({"choices": [{"index": 0, "finish_reason": "stop",
+                                                    "message": {"role": "assistant", "content": content}}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                finally:
+                    with lock:
+                        fake.active -= 1
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+
+    def user_contents(self) -> list[str]:
+        return [next((m["content"] for m in r.get("messages", []) if m.get("role") == "user"), "") for r in self.requests]
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def closed_port_url() -> str:
+    """A URL nothing listens on (the port was bound, then released)."""
+    import socket
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return f"http://127.0.0.1:{port}/v1"
